@@ -11,6 +11,7 @@ import RoomView from './modules/RoomView';
 import { CreateRoomModal } from './modules/CreateRoomModal';
 import { JoinRoomModal } from './modules/JoinRoomModal';
 import { RoomHistorySection } from './modules/RoomHistorySection';
+import ThemeToggle from '../components/ThemeToggle';
 
 function OnlinePageContent() {
   const router = useRouter();
@@ -317,6 +318,7 @@ function OnlinePageContent() {
             <span className="font-bold text-lg">鱼骰 <span className="text-cyan-400 text-xs font-normal">联机版</span></span>
           </div>
           <div className="flex items-center gap-3">
+            <ThemeToggle />
             <OnlineBadge />
             <UserBadge dark />
           </div>
@@ -471,6 +473,7 @@ function OnlinePageContent() {
           <span className="font-bold text-lg">{title}</span>
         </div>
         <div className="flex items-center gap-3">
+          <ThemeToggle />
           <OnlineBadge />
           <UserBadge dark />
         </div>
@@ -522,6 +525,7 @@ function OnlinePageContent() {
             <span className="font-bold text-lg">📚 角色管理</span>
           </div>
           <div className="flex items-center gap-3">
+            <ThemeToggle />
             <OnlineBadge />
             <UserBadge dark />
           </div>

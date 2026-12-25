@@ -7,15 +7,22 @@ import { useRoom } from './RoomContext';
 import { useConfirmDialog } from './ConfirmDialog';
 import NpcImportModal from './NpcImportModal';
 import CharacterCardModal from './CharacterCardModal';
+import GrantWeaponModal from './GrantWeaponModal';
 import KpcImportModal from './KpcImportModal';
 import PrivateChatPanel, { usePrivateGroups } from './PrivateChatPanel';
 import BackgroundGallery from './BackgroundGallery';
+import ThemeToggle from '../../components/ThemeToggle';
+import CombatSetupModal from './CombatSetupModal';
+import CombatOrderModal from './CombatOrderModal';
+import CombatWorkbench from './CombatWorkbench';
+import { normalizeCombatOrder } from './CombatOrderList';
 import { supabase } from '../../lib/supabase';
 import { DEFAULT_AVATAR, DEFAULT_BACKGROUND } from '../../lib/constants';
 import type { DiceGroup } from '../../utils/dice';
-import type { CharacterState } from '../../(single)/page';
-import type { RoomNpcEntry, DiceLog } from './roomTypes';
-import { getRoomNpcEntries, setRoomNpcVisible, removeRoomNpcEntry, deleteDiceLog, insertDiceLog, revealCardSection, setKpcCharacter, sendPrivateMessage } from './roomService';
+import { cocCheck, rollDiceGroups } from '../../utils/dice';
+import type { CharacterState, Weapon } from '../../(single)/page';
+import type { RoomNpcEntry, DiceLog, Combatant, RoomCharacterState } from './roomTypes';
+import { getRoomNpcEntries, setRoomNpcVisible, removeRoomNpcEntry, deleteDiceLog, insertDiceLog, revealCardSection, setKpcCharacter, sendPrivateMessage, applyRoomSan, applyRoomStat, applyRoomSkillMod, applyRoomWeapon, applyRoomItem } from './roomService';
 import { rulesFromRoom, sectionsForViewer, revealedFromMember, CARD_SECTION_OPTIONS } from './roomRules';
 import type { CardSection } from './roomRules';
 
@@ -27,7 +34,7 @@ interface RoomViewProps {
 }
 
 export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby }: RoomViewProps) {
-  const { currentRoom, loading, pauseRoom, deleteRoom, leaveRoom, detachFromRoom, loadRoom, renameRoom, setRoomBackground, broadcastMemberRemoved, diceLogs, performCheck, performCustomRoll, sendCheckRequest, broadcastToRoom } = useRoom();
+  const { currentRoom, loading, pauseRoom, deleteRoom, leaveRoom, detachFromRoom, loadRoom, renameRoom, setRoomBackground, broadcastMemberRemoved, diceLogs, performCheck, performCustomRoll, sendCheckRequest, broadcastToRoom, combatSessions, roomCharacterStates, startCombat, updateCombat, endCombat, tickCombatEffects } = useRoom();
   const { showConfirm, Dialog } = useConfirmDialog();
   const [allCharacters, setAllCharacters] = useState<Record<string, CharacterState>>({});
   const [roomNpcEntries, setRoomNpcEntries] = useState<RoomNpcEntry[]>([]);
@@ -41,6 +48,9 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   const [roomSettingsOpen, setRoomSettingsOpen] = useState(false);
   // 房间信息弹窗（点击头部房间号方框打开；KP/PL 均可查看房规）
   const [rulesInfoOpen, setRulesInfoOpen] = useState(false);
+  // 战斗轮：开启弹窗 / 轮次行动顺序确认弹窗
+  const [combatSetupOpen, setCombatSetupOpen] = useState(false);
+  const [combatOrderOpen, setCombatOrderOpen] = useState(false);
   // KP 背景图库弹窗
   const [bgGalleryOpen, setBgGalleryOpen] = useState(false);
   // 中央背景区实际宽高比（导入裁剪时使用）
@@ -57,7 +67,34 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   const [viewCard, setViewCard] = useState<CharacterState | null>(null);
 
   // 掷骰面板
-  const [rollTab, setRollTab] = useState<'check' | 'custom'>('check');
+  // 底部掷骰面板高度（px；null = 默认 25vh，可拖动调节，最高半屏）
+  const [rollPanelH, setRollPanelH] = useState<number | null>(null);
+  const rollPanelRef = useRef<HTMLDivElement>(null);
+  const panelDragRef = useRef<{ startY: number; startH: number } | null>(null);
+
+  // 拖动面板上边缘调节高度（限制在 13rem ~ 半屏之间）
+  const handlePanelDragStart = useCallback((e: React.MouseEvent) => {
+    const el = rollPanelRef.current;
+    if (!el) return;
+    panelDragRef.current = { startY: e.clientY, startH: el.getBoundingClientRect().height };
+    const onMove = (ev: MouseEvent) => {
+      const st = panelDragRef.current;
+      if (!st) return;
+      const maxH = window.innerHeight * 0.5;
+      const next = Math.max(208, Math.min(maxH, st.startH + (st.startY - ev.clientY)));
+      setRollPanelH(next);
+    };
+    const onUp = () => {
+      panelDragRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+    };
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, []);
+  const [rollTab, setRollTab] = useState<'check' | 'custom' | 'damage'>('check');
   // 技能检定：checkLabel/checkTarget 由角色卡模糊搜索选中写入（不再手动输目标值）
   const [checkLabel, setCheckLabel] = useState('');
   const [checkTarget, setCheckTarget] = useState<number | ''>('');
@@ -68,6 +105,32 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   const [freeLabel, setFreeLabel] = useState('');
   const [freeDiceGroups, setFreeDiceGroups] = useState<DiceGroup[]>([{ count: 1, sides: 6 }]);
   const [freeBonus, setFreeBonus] = useState<number>(0);
+  // 数值变化（仅 KP）：目标角色 / 数值类型 / 骰子组与加值 / 固定值
+  const [vcTargetCid, setVcTargetCid] = useState('');
+  const [vcStat, setVcStat] = useState<'hp' | 'mp' | 'san' | 'luck'>('hp');
+  // 数值变化内的模式：数值 / 技能临时增减 / 临时发放武器 / 临时发放随身物品
+  const [vcMode, setVcMode] = useState<'stat' | 'skill' | 'weapon' | 'item'>('stat');
+  const [vcSkill, setVcSkill] = useState('');
+  // 技能模糊搜索（与掷骰面板一致：输入即筛，选中后写入 vcSkill）
+  const [vcSkillSearch, setVcSkillSearch] = useState('');
+  const [vcSkillFocused, setVcSkillFocused] = useState(false);
+  const [vcSkillDelta, setVcSkillDelta] = useState<number>(10);
+  const [grantWeaponOpen, setGrantWeaponOpen] = useState(false);
+  const [weaponBusy, setWeaponBusy] = useState(false);
+  // 随身物品发放
+  const [vcItemText, setVcItemText] = useState('');
+  const [itemBusy, setItemBusy] = useState(false);
+  const [vcDiceGroups, setVcDiceGroups] = useState<DiceGroup[]>([{ count: 1, sides: 6 }]);
+  const [vcBonus, setVcBonus] = useState<number>(0);
+  const [vcFixed, setVcFixed] = useState<number | ''>('');
+  const [vcBusy, setVcBusy] = useState(false);
+  // 暗骰开关（仅 KP 可见勾选框；心理学技能会自动暗骰，无需勾选）
+  const [darkCheck, setDarkCheck] = useState(false);
+  const [darkFree, setDarkFree] = useState(false);
+  // 暗骰时是否公开掷骰目的：true → PL 端显示技能名/掷骰目的；false → PL 端显示「暗骰」
+  // 心理学默认公开，其他技能/自由掷骰默认不公开
+  const [darkCheckPublic, setDarkCheckPublic] = useState(false);
+  const [darkFreePublic, setDarkFreePublic] = useState(false);
   const logListRef = useRef<HTMLDivElement>(null);
 
   // 右侧历史记录面板（常态显示）+ 底部输入区
@@ -89,6 +152,10 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   // 请求发起频道：公屏或某个密聊群
   const [reqChannel, setReqChannel] = useState<'public' | string>('public');
   const [reqTargets, setReqTargets] = useState<Set<string>>(new Set());
+  // 理智检定（San Check）：成功 / 失败的扣 San 骰（最多 3 组相加；成功可留空表示不扣）
+  const [reqSanCheck, setReqSanCheck] = useState(false);
+  const [reqSanSuccess, setReqSanSuccess] = useState('0');
+  const [reqSanFail, setReqSanFail] = useState('1D10');
   const [reqBusy, setReqBusy] = useState(false);
   // 已取消的请求 id（KP 广播取消；仅本会话有效，刷新后历史取消的请求会重新显示）
   const [cancelledRequestIds, setCancelledRequestIds] = useState<Set<string>>(new Set());
@@ -163,6 +230,307 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
     ? null
     : (speakableGroups.find(g => g.id === rollChannel) ?? null);
 
+  // ---------- 战斗轮：当前可见的战斗会话 ----------
+  // RLS 已保证只返回本人可见的公屏 / 密聊战斗；优先展示与当前掷骰频道匹配的一场
+  const activeCombats = combatSessions.filter(s => s.status === 'active');
+  const currentCombat = activeCombats.find(s => (
+    s.scope_group_id === null ? rollChannel === 'public' : s.scope_group_id === rollChannel
+  )) ?? activeCombats[0] ?? null;
+  // 当前掷骰频道这一作用域内进行中的战斗（KP 开启按钮据此判断：其他密聊群的战斗不阻止新开一场）
+  const channelCombat = activeCombats.find(s => (
+    s.scope_group_id === null ? rollChannel === 'public' : s.scope_group_id === rollChannel
+  )) ?? null;
+  const combatScopeName = currentCombat?.scope_group_id
+    ? (privateGroups.find(g => g.id === currentCombat.scope_group_id)?.name ?? '密聊')
+    : null;
+
+  // ---------- 战斗特效：最近一次攻击 / 反击 / 闪避 ----------
+  // 攻击与反击播放流星式实线光束（无论是否命中）；闪避播放受击方头像虚化 + 半透明
+  const [combatFx, setCombatFx] = useState<
+    { id: string; kind: 'strike' | 'dodge'; fromCid: string; toCid: string } | null
+  >(null);
+  const seenCombatFxRef = useRef<Set<string>>(new Set());
+  const combatFxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const now = Date.now();
+    // 只取近期日志，避免重进房间时回放历史特效
+    const fresh = diceLogs.filter(l =>
+      !seenCombatFxRef.current.has(l.id) &&
+      now - new Date(l.created_at).getTime() < 30000 &&
+      (l.payload?.combat_event === 'attack' || l.payload?.combat_event === 'reaction')
+    );
+    if (fresh.length === 0) return;
+    fresh.forEach(l => seenCombatFxRef.current.add(l.id));
+    const last = fresh[fresh.length - 1];
+    const p = last.payload ?? {};
+    const isDodge = p.combat_event === 'reaction' && p.reaction_type === 'dodge';
+    const isCounter = p.combat_event === 'reaction' && p.reaction_type === 'counter';
+    const fromCid = isDodge || isCounter ? p.target_cid : p.attacker_cid;
+    const toCid = isDodge || isCounter ? p.attacker_cid : p.target_cid;
+    if (!fromCid || !toCid) return;
+    setCombatFx({ id: last.id, kind: isDodge ? 'dodge' : 'strike', fromCid, toCid });
+    if (combatFxTimerRef.current) clearTimeout(combatFxTimerRef.current);
+    // 闪避虚化持续约 2.6 秒，攻击光束约 1.5 秒
+    combatFxTimerRef.current = setTimeout(() => setCombatFx(null), isDodge ? 2600 : 1500);
+  }, [diceLogs]);
+
+  // 卸载时清理特效计时器
+  useEffect(() => () => {
+    if (combatFxTimerRef.current) clearTimeout(combatFxTimerRef.current);
+  }, []);
+
+  // 角色在战斗中的最新数值：优先取房间级运行时状态表（长期持久化），
+  // 其次取最近一场战斗（含已结束），最后回落到角色卡设定
+  const runtimeStateOf = (characterId: string): RoomCharacterState | null => {
+    let best: RoomCharacterState | null = null;
+    Object.values(roomCharacterStates).forEach(s => {
+      if (s.character_id !== characterId) return;
+      if (!best || (s.updated_at ?? '') > (best.updated_at ?? '')) best = s;
+    });
+    return best;
+  };
+
+  // 把运行时里的临时调整（技能/属性增减、临时武器）叠加到角色卡上：
+  // 仅用于展示与掷骰取值，不回写角色卡的正式数据
+  const charWithRuntimeMods = (char: CharacterState | null | undefined): CharacterState | null => {
+    if (!char) return null;
+    const rt = runtimeStateOf(char.id);
+    const mods = rt?.skill_mods ?? null;
+    const extras = Array.isArray(rt?.extra_weapons) ? (rt?.extra_weapons as Weapon[]) : [];
+    const extraItems = Array.isArray(rt?.extra_possessions) ? (rt?.extra_possessions as string[]) : [];
+    const hasMods = !!mods && Object.keys(mods).length > 0;
+    if (!hasMods && extras.length === 0 && extraItems.length === 0) return char;
+
+    const attributes = { ...(char.attributes || {}) };
+    const skills = { ...(char.skills || {}) };
+    if (mods) {
+      Object.entries(mods).forEach(([k, v]) => {
+        const delta = Number(v) || 0;
+        // 属性不在技能里时改属性，否则改技能；效果值不低于 0
+        if (k in attributes && !(k in skills)) attributes[k] = Math.max(0, (attributes[k] || 0) + delta);
+        else skills[k] = Math.max(0, (skills[k] ?? 0) + delta);
+      });
+    }
+    return {
+      ...char,
+      attributes,
+      skills,
+      weapons: [...(char.weapons || []), ...extras.map(w => ({ ...w, temp: true }))],
+      possessions: [...(char.possessions || []), ...extraItems],
+    };
+  };
+  // 全房角色卡的叠加视图（战斗读取武器 / 技能时用，保证临时武器与技能增减生效）
+  const charactersWithMods: Record<string, CharacterState> = Object.fromEntries(
+    Object.entries(allCharacters).map(([id, c]) => [id, charWithRuntimeMods(c) ?? c])
+  );
+
+  const latestCombatantOf = (characterId: string): Combatant | null => {
+    const sorted = [...combatSessions].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    for (const s of sorted) {
+      const c = (s.turn_order ?? []).find(x => x.character_id === characterId);
+      if (c) return c;
+    }
+    return null;
+  };
+
+  // 开战候选角色：在房成员绑定的 PC / KPC + KP 导入的全部 NPC / 怪物实例
+  const combatCandidates: Combatant[] = (() => {
+    const list: Combatant[] = [];
+    (currentRoom?.members ?? [])
+      .filter(m => m.status === 'active' && m.character_id)
+      .forEach(m => {
+        const char = allCharacters[m.character_id as string];
+        if (!char) return;
+        const prev = latestCombatantOf(char.id);
+        const rt = roomCharacterStates[`pc:${m.user_id}`];
+        list.push({
+          cid: `pc:${m.user_id}`,
+          name: char.name,
+          kind: m.role === 'kp' ? 'kpc' : 'pc',
+          character_id: char.id,
+          owner_user_id: m.user_id,
+          avatar: char.avatar,
+          dex: Number(char.attributes?.['敏捷'] ?? 0),
+          hp: rt ? rt.hp : prev ? prev.hp : (char.hp?.current ?? 0),
+          hpMax: rt && rt.hp_max > 0 ? rt.hp_max : prev && prev.hpMax > 0 ? prev.hpMax : (char.hp?.max ?? 0),
+          status: rt && rt.hp <= 0 ? 'unconscious' : prev && prev.hp <= 0 ? 'unconscious' : 'normal',
+        });
+      });
+    roomNpcEntries.forEach(entry => {
+      if (!entry.visible) return;
+      const char = allCharacters[entry.character_id];
+      if (!char) return;
+      const sameList = roomNpcEntries.filter(e => e.character_id === entry.character_id);
+      const display = char.type === 'mob' && sameList.length > 1
+        ? `${char.name} #${sameList.indexOf(entry) + 1}`
+        : char.name;
+      // NPC / 怪物按实例（cid）取上次战斗的数值，避免同名怪物共用血量
+      const prevEntry = [...combatSessions]
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+        .map(s => (s.turn_order ?? []).find(x => x.cid === `entry:${entry.id}`))
+        .find(Boolean) ?? null;
+      const rtEntry = roomCharacterStates[`entry:${entry.id}`];
+      list.push({
+        cid: `entry:${entry.id}`,
+        name: display,
+        kind: char.type === 'mob' ? 'mob' : 'npc',
+        character_id: char.id,
+        owner_user_id: userId,
+        avatar: char.avatar,
+        dex: Number(char.attributes?.['敏捷'] ?? 0),
+        hp: rtEntry ? rtEntry.hp : prevEntry ? prevEntry.hp : (char.hp?.current ?? 0),
+        hpMax: rtEntry && rtEntry.hp_max > 0 ? rtEntry.hp_max : prevEntry && prevEntry.hpMax > 0 ? prevEntry.hpMax : (char.hp?.max ?? 0),
+        status: rtEntry
+          ? (rtEntry.hp <= 0 ? (char.type === 'mob' ? 'dead' : 'unconscious') : 'normal')
+          : prevEntry && prevEntry.hp <= 0
+            ? (char.type === 'mob' ? 'dead' : 'unconscious')
+            : 'normal',
+      });
+    });
+    return list.sort((a, b) => b.dex - a.dex);
+  })();
+
+  // 每轮结束（phase=order_confirm）自动弹出顺序确认（仅 KP）
+  useEffect(() => {
+    if (isCreator && currentCombat?.phase === 'order_confirm' && currentCombat.status === 'active') {
+      setCombatOrderOpen(true);
+    }
+  }, [isCreator, currentCombat?.id, currentCombat?.phase, currentCombat?.status]);
+
+  // KP 开启战斗轮
+  const handleStartCombat = async (scopeGroupId: string | null, combatants: Combatant[]) => {
+    if (!currentRoom) return;
+    try {
+      const session = await startCombat({
+        roomId: currentRoom.id,
+        createdBy: userId,
+        scopeGroupId,
+        turnOrder: combatants,
+      });
+      setRollChannel(scopeGroupId ?? 'public');
+      setCombatSetupOpen(false);
+      const groupName = scopeGroupId
+        ? (privateGroups.find(g => g.id === scopeGroupId)?.name ?? '密聊')
+        : null;
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        char_name: '守秘人',
+        msg_type: 'status',
+        label: `⚔ KP 开启战斗轮（${combatants.length} 名角色参战）`,
+        payload: {
+          combat_session_id: session.id,
+          combat_event: 'notice',
+          ...(scopeGroupId ? { group_id: scopeGroupId, group_name: groupName } : {}),
+        },
+      }).catch(() => {});
+      toast.success('战斗轮已开启');
+    } catch (err: any) {
+      toast.error(err.message || '开启战斗轮失败');
+    }
+  };
+
+  // KP 确认下一轮行动顺序（默认已按敏捷重新排序）
+  const handleConfirmCombatOrder = async (combatants: Combatant[]) => {
+    if (!currentCombat) return;
+    try {
+      // 新一轮开始：先结算持续伤害（客户端掷骰，RPC 原子扣血并推进效果计时）
+      const dotDamages: { cid: string; amount: number }[] = [];
+      for (const c of currentCombat.turn_order ?? []) {
+        const dot = c.effects?.find(e => e.type === 'dot' && e.rounds > 0);
+        if (!dot) continue;
+        const groups = (dot.damage || []).filter(d => d.count >= 1 && d.sides >= 1);
+        if (groups.length === 0) continue;
+        let total = 0;
+        groups.forEach(g => {
+          for (let i = 0; i < g.count; i++) total += Math.floor(Math.random() * g.sides) + 1;
+          total += g.bonus || 0;
+        });
+        if (total > 0) dotDamages.push({ cid: c.cid, amount: total });
+      }
+      let baseOrder = normalizeCombatOrder(combatants);
+      if (dotDamages.length > 0) {
+        const ticked = await tickCombatEffects(currentCombat.id, dotDamages);
+        // RPC 返回的顺序即最新 turn_order（已扣血并递减效果回合）
+        const tickedMap = new Map(ticked.map(c => [c.cid, c]));
+        baseOrder = normalizeCombatOrder(
+          baseOrder.map(c => {
+            const t = tickedMap.get(c.cid);
+            return t ? { ...c, hp: t.hp, status: t.status, effects: t.effects, major_wound: t.major_wound, need_con: t.need_con } : c;
+          })
+        );
+        const summary = dotDamages
+          .map(d => `${tickedMap.get(d.cid)?.name ?? '角色'} -${d.amount}`)
+          .join('，');
+        await insertDiceLog({
+          room_id: currentCombat.room_id,
+          user_id: userId,
+          char_name: '守秘人',
+          msg_type: 'status',
+          label: `🩸 持续伤害结算：${summary}`,
+          payload: {
+            combat_session_id: currentCombat.id,
+            combat_event: 'notice',
+            ...(currentCombat.scope_group_id
+              ? { group_id: currentCombat.scope_group_id, group_name: combatScopeName }
+              : {}),
+          },
+        }).catch(() => {});
+      }
+      await updateCombat(currentCombat.id, {
+        phase: 'acting',
+        round: currentCombat.round + 1,
+        current_index: 0,
+        pending: null,
+        turn_order: baseOrder,
+      });
+      setCombatOrderOpen(false);
+      await insertDiceLog({
+        room_id: currentCombat.room_id,
+        user_id: userId,
+        char_name: '守秘人',
+        msg_type: 'status',
+        label: `🔁 第 ${currentCombat.round + 1} 轮行动顺序已确认`,
+        payload: {
+          combat_session_id: currentCombat.id,
+          combat_event: 'notice',
+          ...(currentCombat.scope_group_id
+            ? { group_id: currentCombat.scope_group_id, group_name: combatScopeName }
+            : {}),
+        },
+      }).catch(() => {});
+    } catch (err: any) {
+      toast.error(err.message || '确认行动顺序失败');
+    }
+  };
+
+  // KP 结束战斗轮
+  const handleEndCombat = async () => {
+    if (!currentCombat) return;
+    try {
+      await endCombat(currentCombat.id);
+      setCombatOrderOpen(false);
+      await insertDiceLog({
+        room_id: currentCombat.room_id,
+        user_id: userId,
+        char_name: '守秘人',
+        msg_type: 'status',
+        label: '■ KP 结束了战斗轮',
+        payload: {
+          combat_session_id: currentCombat.id,
+          combat_event: 'notice',
+          ...(currentCombat.scope_group_id
+            ? { group_id: currentCombat.scope_group_id, group_name: combatScopeName }
+            : {}),
+        },
+      }).catch(() => {});
+      toast.success('战斗轮已结束');
+    } catch (err: any) {
+      toast.error(err.message || '结束战斗失败');
+    }
+  };
+
   // 掷骰频道失效（群被解散 / 本人被禁言）时回退到公屏
   useEffect(() => {
     if (rollChannel !== 'public' && !speakableGroups.some(g => g.id === rollChannel)) {
@@ -178,8 +546,10 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
     (reqGroup?.members ?? []).filter(m => m.can_speak).map(m => m.user_id)
   );
   const reqGroupMemberIds = new Set((reqGroup?.members ?? []).map(m => m.user_id));
+  // 目标角色候选：所有 PL；KP 若绑定了 KPC 也可作为目标（由 KP 自己应答）
   const reqCandidates = (currentRoom?.members ?? []).filter(m =>
-    m.role !== 'kp' && (reqChannel === 'public' || reqGroupMemberIds.has(m.user_id))
+    (m.role !== 'kp' || (m.user_id === currentRoom?.creator_id && !!m.character_id))
+    && (reqChannel === 'public' || reqGroupMemberIds.has(m.user_id))
   );
 
   // 掷骰频道选择器：公屏（默认）或本人可发言的密聊群
@@ -398,15 +768,69 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   // KP 导入的 KPC（KP 扮演的 PC 角色）：可参与技能检定
   const kpcCharacter = isCreator && myCharacterId ? allCharacters[myCharacterId] ?? null : null;
 
+  // ---------- 数值变化（仅 KP）：可调整的角色与当前数值 ----------
+  // 目标：房间内在场成员角色（PC / KPC）+ KP 在房的全部 NPC / 怪物实例（含对 PL 隐藏的）
+  type StatTarget = {
+    cid: string;
+    name: string;
+    kind: 'pc' | 'kpc' | 'npc' | 'mob';
+    character: CharacterState;
+  };
+  const statTargets: StatTarget[] = (() => {
+    const list: StatTarget[] = [];
+    (currentRoom?.members ?? [])
+      .filter(m => m.status === 'active' && m.character_id)
+      .forEach(m => {
+        const char = allCharacters[m.character_id as string];
+        if (!char) return;
+        list.push({
+          cid: `pc:${m.user_id}`,
+          name: m.role === 'kp' ? `KPC·${char.name}` : char.name,
+          kind: m.role === 'kp' ? 'kpc' : 'pc',
+          character: char,
+        });
+      });
+    npcOptions.forEach(o => {
+      list.push({
+        cid: `entry:${o.entryId}`,
+        name: `${o.character.type === 'mob' ? '怪物·' : 'NPC·'}${o.display}`,
+        kind: o.character.type === 'mob' ? 'mob' : 'npc',
+        character: o.character,
+      });
+    });
+    return list;
+  })();
+  const vcTarget = statTargets.find(t => t.cid === vcTargetCid) ?? statTargets[0] ?? null;
+
+  // 某项数值的当前值 / 上限：运行时状态优先（战斗、San Check、KP 手动调整都会写入），
+  // 其次回落到角色卡设定
+  const statOf = (t: StatTarget | null, stat: 'hp' | 'mp' | 'san' | 'luck'): { cur: number; max: number } => {
+    if (!t) return { cur: 0, max: 0 };
+    const rt = roomCharacterStates[t.cid];
+    const card = t.character[stat];
+    const cardCur = card?.current ?? 0;
+    const cardMax = card?.max ?? 0;
+    if (stat === 'hp') {
+      return { cur: rt ? rt.hp : cardCur, max: rt && rt.hp_max > 0 ? rt.hp_max : cardMax };
+    }
+    const cur = typeof rt?.[stat] === 'number' ? (rt[stat] as number) : cardCur;
+    const maxRuntime = rt?.[`${stat}_max` as 'san_max' | 'mp_max' | 'luck_max'];
+    return { cur, max: maxRuntime && maxRuntime > 0 ? maxRuntime : cardMax };
+  };
+  const vcCurrent = statOf(vcTarget, vcStat);
+
   // ---------- 技能检定：以角色卡数值为依据的模糊搜索 ----------
   // 检定所依据的角色卡：PL = 自己角色；KP = 代掷下拉所选（KPC / NPC / 怪物）
-  const checkCharacter = isCreator
-    ? (selectedEntryId === 'kpc'
-        ? kpcCharacter
-        : npcOptions.find(o => o.entryId === selectedEntryId)?.character
-          ?? npcOptions[0]?.character
-          ?? kpcCharacter)
-    : (myCharacterId ? allCharacters[myCharacterId] ?? null : null);
+  // 取值叠加 KP 的临时技能增减，保证调整后按新数值掷骰
+  const checkCharacter = charWithRuntimeMods(
+    isCreator
+      ? (selectedEntryId === 'kpc'
+          ? kpcCharacter
+          : npcOptions.find(o => o.entryId === selectedEntryId)?.character
+            ?? npcOptions[0]?.character
+            ?? kpcCharacter)
+      : (myCharacterId ? allCharacters[myCharacterId] ?? null : null)
+  );
 
   // 可检定项：属性 + 技能合并，剔除 HP/MP/SAN/LUCK 伪技能（与单机版一致）
   const CHECK_BLACKLIST = ['体力（hp）', '魔法（mp）', '理智（san）', '幸运（luck）', 'hp', 'mp', 'san', 'luck'];
@@ -416,14 +840,58 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           .filter(([name]) => !CHECK_BLACKLIST.includes(name.toLowerCase()))
           .map(([name, value]) => ({ name, value: Number(value) || 0 }));
         // 理智/幸运是独立状态值（不在属性与技能字典里），按当前值追加为可检定项；同名键以状态值为准
+        // 理智检定只能由 KP 发起，玩家端的技能选择里不提供「理智」
         const merged = new Map(base.map(it => [it.name, it]));
-        merged.set('理智', { name: '理智', value: checkCharacter.san?.current ?? 0 });
+        if (isCreator) merged.set('理智', { name: '理智', value: checkCharacter.san?.current ?? 0 });
         merged.set('幸运', { name: '幸运', value: checkCharacter.luck?.current ?? 0 });
         return [...merged.values()];
       })()
     : [];
   // 模糊匹配：名称包含搜索词即可（与单机版一致）
   const filteredCheckItems = checkSelectable.filter(it => it.name.toLowerCase().includes(checkSearch.trim().toLowerCase()));
+
+  // ---------- 数值变化 · 技能临时增减 ----------
+  // 可调整项：目标的属性 + 技能（叠加临时增减后的效果值），剔除 HP/MP/SAN/LUCK 伪技能
+  const vcChar = charWithRuntimeMods(vcTarget?.character) ?? vcTarget?.character ?? null;
+  const vcSkillOptions: Array<{ name: string; base: number; mod: number }> = vcChar
+    ? (() => {
+        const mods = (vcTarget && roomCharacterStates[vcTarget.cid]?.skill_mods) || {};
+        const names = Object.keys({ ...(vcChar.attributes || {}), ...(vcChar.skills || {}) })
+          .filter(n => !CHECK_BLACKLIST.includes(n.toLowerCase()));
+        return names.map(n => {
+          const base = Number(vcChar.skills?.[n] ?? vcChar.attributes?.[n] ?? 0) || 0;
+          return { name: n, base, mod: Number(mods[n] || 0) };
+        });
+      })()
+    : [];
+  const vcSkillItem = vcSkillOptions.find(o => o.name === vcSkill) ?? null;
+  // 技能模糊搜索候选：名称包含搜索词即可（与掷骰面板一致）
+  const filteredVcSkills = vcSkillSearch.trim() === ''
+    ? vcSkillOptions
+    : vcSkillOptions.filter(o => o.name.toLowerCase().includes(vcSkillSearch.trim().toLowerCase()));
+  // 切换目标角色时清空已选技能与搜索词，避免残留旧卡数值
+  useEffect(() => {
+    setVcSkill('');
+    setVcSkillSearch('');
+  }, [vcTargetCid]);
+  // 已发放的临时武器 / 随身物品（按 cid 读取）
+  const vcExtraWeapons: Weapon[] = (vcTarget && Array.isArray(roomCharacterStates[vcTarget.cid]?.extra_weapons)
+    ? (roomCharacterStates[vcTarget.cid]!.extra_weapons as Weapon[])
+    : []);
+  const vcExtraItems: string[] = (vcTarget && Array.isArray(roomCharacterStates[vcTarget.cid]?.extra_possessions)
+    ? (roomCharacterStates[vcTarget.cid]!.extra_possessions as string[])
+    : []);
+  // 随身物品只属于 PC（角色卡设定里只有 PC 有随身物品栏）
+  const vcCanGrantItem = vcTarget?.kind === 'pc' || vcTarget?.kind === 'kpc';
+
+  // 武器伤害展示文字（临时武器列表用）
+  const weaponDamageText = (w: Weapon): string => {
+    const parts = (w.damage || [])
+      .filter(d => d.count >= 1 && d.sides >= 1)
+      .map(d => (d.bonus ? `${d.count}D${d.sides}+${d.bonus}` : `${d.count}D${d.sides}`));
+    const db = w.dbType === 'half' ? '+0.5DB' : w.dbType === 'full' ? '+1DB' : '';
+    return `${parts.join('+') || '无伤害'}${db}`;
+  };
 
   // 切换检定角色（PL 换卡 / KP 切换代掷对象）时清空已选技能，避免残留旧卡数值
   const checkCharId = checkCharacter?.id ?? null;
@@ -466,6 +934,11 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
     if (isCreator && npcOptions.length === 0 && !kpcCharacter) setRollTab('custom');
   }, [isCreator, npcOptions.length, kpcCharacter]);
 
+  // 数值变化页签依赖可调整的角色：全部离开 / 被移除时回退到自由掷骰
+  useEffect(() => {
+    if (rollTab === 'damage' && statTargets.length === 0) setRollTab('custom');
+  }, [rollTab, statTargets.length]);
+
   // 检定：从角色卡模糊搜索选中技能/属性后发起 1D100；KP 必须选定代掷的 KPC/NPC/怪物
   const handlePerformCheck = async () => {
     const label = checkLabel.trim();
@@ -503,6 +976,9 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           target,
           characterId: pick.id,
           charName: pickName || pick.name,
+          hidden: darkCheck,
+          // 心理学默认公开掷骰目的；其他技能跟随"公开掷骰目的"勾选
+          publicPurpose: label === '心理学' ? true : darkCheckPublic,
           groupId: rollGroup?.id ?? null,
           groupName: rollGroup?.name ?? null,
         });
@@ -513,6 +989,10 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           target,
           characterId: myCharacterId,
           charName: myChar?.name || displayName,
+          // PL 掷「心理学」自动暗骰（心理学出目对掷骰者自身不可见）
+          hidden: label === '心理学',
+          // 心理学目的对全房公开
+          publicPurpose: label === '心理学',
           groupId: rollGroup?.id ?? null,
           groupName: rollGroup?.name ?? null,
         });
@@ -520,6 +1000,8 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
       setCheckLabel('');
       setCheckTarget('');
       setCheckSearch('');
+      setDarkCheck(false);
+      setDarkCheckPublic(false);
     } catch (err: any) {
       toast.error(err.message || '掷骰失败');
     }
@@ -547,6 +1029,8 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           groups: validGroups,
           bonus: freeBonus,
           charName: kpSelectedCharName || '守秘人',
+          hidden: darkFree,
+          publicPurpose: darkFreePublic,
           groupId: rollGroup?.id ?? null,
           groupName: rollGroup?.name ?? null,
         });
@@ -565,6 +1049,8 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
       setFreeLabel('');
       setFreeBonus(0);
       setFreeDiceGroups([{ count: 1, sides: 6 }]);
+      setDarkFree(false);
+      setDarkFreePublic(false);
     } catch (err: any) {
       toast.error(err.message || '掷骰失败');
     }
@@ -583,6 +1069,312 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   };
   const removeFreeGroup = (index: number) => {
     setFreeDiceGroups(prev => prev.filter((_, i) => i !== index));
+  };
+
+  // 数值变化的骰子组操作（与自由掷骰相互独立）
+  const updateVcGroup = (index: number, field: keyof DiceGroup, value: number) => {
+    setVcDiceGroups(prev => {
+      const next = [...prev];
+      next[index] = { ...next[index], [field]: Math.max(1, value) };
+      return next;
+    });
+  };
+  const addVcGroup = () => {
+    setVcDiceGroups(prev => (prev.length < 3 ? [...prev, { count: 1, sides: 6 }] : prev));
+  };
+  const removeVcGroup = (index: number) => {
+    setVcDiceGroups(prev => prev.filter((_, i) => i !== index));
+  };
+
+  // 数值变化（仅 KP）：把骰子 / 固定值的数额写到目标的运行时状态，并写一条 damage 日志
+  const handleValueChange = async (isDamage: boolean) => {
+    if (!currentRoom || !vcTarget) {
+      toast('没有可调整数值的角色');
+      return;
+    }
+    if (vcStat === 'luck' && vcTarget.kind === 'mob') {
+      toast('怪物没有幸运值，无法调整');
+      return;
+    }
+
+    // 变化量：填写固定值时忽略骰子（与单机版一致）
+    let amount = 0;
+    let detail = '';
+    if (vcFixed !== '') {
+      amount = Math.max(0, Math.floor(Number(vcFixed) || 0));
+      detail = `${isDamage ? '-' : '+'}${amount}`;
+    } else {
+      const groups = vcDiceGroups.filter(g => g.count >= 1 && g.sides >= 1);
+      if (groups.length === 0) {
+        toast('请配置至少一组有效骰子');
+        return;
+      }
+      const rolled = rollDiceGroups(groups, vcBonus);
+      amount = Math.max(0, rolled.total);
+      const formula = groups.map(g => `${g.count}D${g.sides}`).join('+');
+      const process = rolled.parts.flatMap(p => p.rolls).join('+');
+      const bonusStr = vcBonus !== 0 ? `${vcBonus > 0 ? '+' : ''}${vcBonus}` : '';
+      detail = `${isDamage ? '-' : '+'}${formula}${bonusStr} = ${process}${bonusStr} = ${amount}`;
+    }
+    if (amount <= 0) {
+      toast('变化量需大于 0');
+      return;
+    }
+
+    const target = vcTarget;
+    const char = target.character;
+    const before = statOf(target, vcStat);
+    const statKey = vcStat.toUpperCase();
+
+    setVcBusy(true);
+    try {
+      const applied = await applyRoomStat({
+        roomId: currentRoom.id,
+        cid: target.cid,
+        characterId: char.id,
+        name: target.name,
+        kind: target.kind,
+        stat: vcStat,
+        delta: (isDamage ? -1 : 1) * amount,
+        bases: {
+          hp: char.hp?.current ?? 0,
+          hp_max: char.hp?.max ?? 0,
+          mp: char.mp?.current ?? 0,
+          mp_max: char.mp?.max ?? 0,
+          san: char.san?.current ?? 0,
+          san_max: char.san?.max ?? 99,
+          luck: char.luck?.current ?? 0,
+          luck_max: char.luck?.max ?? 99,
+        },
+      });
+
+      const after = applied.value;
+      const statusText =
+        vcStat === 'hp' && (applied.status === 'dying' ? ' · 濒死'
+          : applied.status === 'unconscious' ? ' · 昏迷'
+            : applied.status === 'dead' ? ' · 死亡'
+              : '');
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: char.id,
+        char_name: target.name,
+        msg_type: 'damage',
+        label: `${statKey}${isDamage ? '损失' : '恢复'}`,
+        roll: amount,
+        target: before.cur,
+        level: `${before.cur} → ${after}（${detail}${statusText}）`,
+        payload: {
+          stat: vcStat,
+          amount,
+          prev: before.cur,
+          next: after,
+          max: applied.max,
+          status: applied.status,
+        },
+      }).catch(err => {
+        console.error('写入数值变化日志失败:', err);
+      });
+
+      toast.success(`${target.name} ${statKey} ${before.cur} → ${after}${statusText}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '数值调整失败');
+    } finally {
+      setVcBusy(false);
+    }
+  };
+
+  // 技能 / 属性数值临时增减（仅 KP）：累加到运行时 skill_mods，掷骰与卡面按新值生效
+  const handleSkillMod = async (sign: 1 | -1) => {
+    if (!currentRoom || !vcTarget) {
+      toast('没有可调整的角色');
+      return;
+    }
+    if (!vcSkillItem) {
+      toast('请先选择技能或属性');
+      return;
+    }
+    const amount = Math.max(1, Math.floor(Number(vcSkillDelta) || 0));
+    const base = vcSkillItem.base;
+    const before = base + vcSkillItem.mod;
+    const after = Math.max(0, before + sign * amount);
+    const preview = Math.max(-base, vcSkillItem.mod + sign * amount);
+
+    setVcBusy(true);
+    try {
+      await applyRoomSkillMod({
+        roomId: currentRoom.id,
+        cid: vcTarget.cid,
+        characterId: vcTarget.character.id,
+        name: vcTarget.name,
+        skill: vcSkillItem.name,
+        base,
+        delta: sign * amount,
+      });
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: vcTarget.character.id,
+        char_name: vcTarget.name,
+        msg_type: 'status',
+        label: `${sign > 0 ? '📈' : '📉'}「${vcTarget.name}」${vcSkillItem.name} ${sign > 0 ? '+' : '-'}${amount}（${before} → ${after}${preview !== 0 ? `，临时${preview > 0 ? '+' : ''}${preview}` : ''}）`,
+      }).catch(err => {
+        console.error('写入技能调整日志失败:', err);
+      });
+
+      toast.success(`${vcSkillItem.name} ${before} → ${after}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '技能调整失败');
+    } finally {
+      setVcBusy(false);
+    }
+  };
+
+  // 临时发放武器（仅 KP）：写入运行时 extra_weapons，战斗轮可直接选用
+  const handleGrantWeapon = async (weapon: Weapon) => {
+    if (!currentRoom || !vcTarget) return;
+    setWeaponBusy(true);
+    try {
+      const id = `tmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const payload = { ...weapon, id };
+      await applyRoomWeapon({
+        roomId: currentRoom.id,
+        cid: vcTarget.cid,
+        characterId: vcTarget.character.id,
+        name: vcTarget.name,
+        action: 'add',
+        weapon: payload,
+      });
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: vcTarget.character.id,
+        char_name: vcTarget.name,
+        msg_type: 'status',
+        label: `🎁「${vcTarget.name}」获得武器「${payload.name}」（${weaponDamageText(payload)}）`,
+      }).catch(err => {
+        console.error('写入发放武器日志失败:', err);
+      });
+
+      toast.success(`已向「${vcTarget.name}」发放「${payload.name}」`);
+      setGrantWeaponOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '发放武器失败');
+    } finally {
+      setWeaponBusy(false);
+    }
+  };
+
+  // 收回临时发放的武器（仅 KP）
+  const handleRemoveWeapon = async (weaponId: string, weaponName: string) => {
+    if (!currentRoom || !vcTarget) return;
+    setWeaponBusy(true);
+    try {
+      await applyRoomWeapon({
+        roomId: currentRoom.id,
+        cid: vcTarget.cid,
+        characterId: vcTarget.character.id,
+        name: vcTarget.name,
+        action: 'remove',
+        weapon: { id: weaponId },
+      });
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: vcTarget.character.id,
+        char_name: vcTarget.name,
+        msg_type: 'status',
+        label: `🗑 收回「${vcTarget.name}」的武器「${weaponName}」`,
+      }).catch(err => {
+        console.error('写入收回武器日志失败:', err);
+      });
+
+      toast.success(`已收回「${weaponName}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '收回武器失败');
+    } finally {
+      setWeaponBusy(false);
+    }
+  };
+
+  // 临时发放随身物品（仅 KP）：写入运行时 extra_possessions，房间内角色卡追加显示
+  const handleGrantItem = async () => {
+    if (!currentRoom || !vcTarget) return;
+    const item = vcItemText.trim();
+    if (!item) {
+      toast('请填写物品名称');
+      return;
+    }
+    if (!vcCanGrantItem) {
+      toast('随身物品只能发放给 PC / KPC');
+      return;
+    }
+    setItemBusy(true);
+    try {
+      await applyRoomItem({
+        roomId: currentRoom.id,
+        cid: vcTarget.cid,
+        characterId: vcTarget.character.id,
+        name: vcTarget.name,
+        action: 'add',
+        item,
+      });
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: vcTarget.character.id,
+        char_name: vcTarget.name,
+        msg_type: 'status',
+        label: `🎒「${vcTarget.name}」获得随身物品「${item}」`,
+      }).catch(err => {
+        console.error('写入发放物品日志失败:', err);
+      });
+
+      toast.success(`已向「${vcTarget.name}」发放「${item}」`);
+      setVcItemText('');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '发放物品失败');
+    } finally {
+      setItemBusy(false);
+    }
+  };
+
+  // 收回临时随身物品（仅 KP）
+  const handleRemoveItem = async (item: string) => {
+    if (!currentRoom || !vcTarget) return;
+    setItemBusy(true);
+    try {
+      await applyRoomItem({
+        roomId: currentRoom.id,
+        cid: vcTarget.cid,
+        characterId: vcTarget.character.id,
+        name: vcTarget.name,
+        action: 'remove',
+        item,
+      });
+
+      await insertDiceLog({
+        room_id: currentRoom.id,
+        user_id: userId,
+        character_id: vcTarget.character.id,
+        char_name: vcTarget.name,
+        msg_type: 'status',
+        label: `🗑 收回「${vcTarget.name}」的随身物品「${item}」`,
+      }).catch(err => {
+        console.error('写入收回物品日志失败:', err);
+      });
+
+      toast.success(`已收回「${item}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '收回物品失败');
+    } finally {
+      setItemBusy(false);
+    }
   };
 
   // 检定等级 → 颜色
@@ -608,6 +1400,9 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   // 历史记录面板当前实际展示的日志（受设置弹窗的复选框控制）：
   // 密聊消息与密聊群内掷骰额外按群过滤（含已解散群，群列表从历史日志中提取）
   const visibleDiceLogs = diceLogs.filter(l => {
+    // KP 端：暗骰占位行（payload.companion_for 指向真实 hidden 行）不显示，
+    // 避免与真实行重复；PL 端 RLS 收不到 hidden 行，只能看到占位行
+    if (isCreator && l.payload?.companion_for) return false;
     if (l.msg_type === 'whisper') {
       if (!logFilter.speech) return false;
       const gid = (l.payload?.group_id as string | undefined) ?? '';
@@ -660,7 +1455,8 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   // 全部检定请求行（msg_type='request'，按时间正序）
   const checkRequests = diceLogs.filter(l => l.msg_type === 'request');
 
-  // 聚合某个请求的应答进度：按 payload.request_id 匹配 PL 的 check 应答行，每人取最新一次。
+  // 聚合某个请求的应答进度：按 payload.request_id 匹配 PL 的 check/hidden 应答行，每人取最新一次。
+  // 暗骰应答的真实结果存在 hidden 行中（RLS 仅 KP 可见），故需同时聚合 hidden 行。
   // 仅统计"有几人已掷"，不判定通过与否——过没过、通过后如何处理由 KP 自行判断。
   const getRequestProgress = (req: DiceLog) => {
     const rid = (req.payload?.request_id as string | undefined) ?? '';
@@ -668,8 +1464,13 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
     const byUser = new Map<string, DiceLog>();
     if (rid) {
       diceLogs.forEach(l => {
-        if (l.msg_type === 'check' && l.payload?.request_id === rid) {
-          byUser.set(l.user_id, l);
+        if ((l.msg_type === 'check' || l.msg_type === 'hidden') && l.payload?.request_id === rid) {
+          // 暗骰应答：占位 check 行与真实 hidden 行均带 request_id；
+          // 真实 hidden 行（KP 可见）优先，避免被占位行的 null 出目覆盖
+          const prev = byUser.get(l.user_id);
+          if (!prev || (l.msg_type === 'hidden' && prev.msg_type !== 'hidden')) {
+            byUser.set(l.user_id, l);
+          }
         }
       });
     }
@@ -696,6 +1497,24 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
 
   // PL 应答检定请求：目标值取自己角色卡，应答行携带 request_id 供各端聚合；
   // 卡上没有该技能/属性时不掷骰（无"默认 5%"设定）
+  // 解析扣 San 骰表达式（如 "1D6+1D4+2"，最多 3 组骰子 + 固定加值；"0" 表示不扣）
+  const rollSanExpr = (expr: string): number => {
+    const text = (expr || '').replace(/\s+/g, '').toUpperCase();
+    if (!text || text === '0') return 0;
+    const groups: DiceGroup[] = [];
+    let bonus = 0;
+    for (const token of text.split('+').filter(Boolean)) {
+      const dice = token.match(/^(\d{1,2})D(\d{1,3})$/);
+      if (dice) { groups.push({ count: Number(dice[1]), sides: Number(dice[2]) }); continue; }
+      const num = token.match(/^(\d{1,3})$/);
+      if (num) { bonus += Number(num[1]); continue; }
+      throw new Error(`无法识别的骰子格式：${token}`);
+    }
+    if (groups.length > 3) throw new Error('最多只能相加 3 组骰子');
+    if (groups.length === 0) return bonus;
+    return rollDiceGroups(groups, bonus).total;
+  };
+
   const handleAnswerRequest = useCallback(async (req: DiceLog) => {
     const myChar = myCharacterId ? allCharacters[myCharacterId] : null;
     if (!myChar) {
@@ -721,11 +1540,72 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
       }
     }
     try {
+      // 理智检定（San Check）：KP 预设成功 / 失败的扣 San 骰，应答后自动结算
+      if (req.payload?.san_check) {
+        if (!currentRoom) return;
+        const target = resolveCheckTarget(myChar, req.label);
+        if (target <= 0) {
+          toast.error('你的角色卡没有理智值，无法应答');
+          return;
+        }
+        const result = cocCheck(
+          target,
+          currentRoom?.crit_threshold ?? 3,
+          currentRoom?.fumble_threshold ?? 98,
+        );
+        const success = result.level !== '失败' && result.level !== '大失败';
+        const exprText = success
+          ? ((req.payload?.san_success as string) || '0')
+          : ((req.payload?.san_fail as string) || '1D10');
+        const loss = rollSanExpr(exprText);
+
+        const cid = `pc:${userId}`;
+        const rt = roomCharacterStates[cid];
+        const applied = await applyRoomSan({
+          roomId: currentRoom.id,
+          cid,
+          characterId: myCharacterId,
+          name: myChar.name,
+          hp: rt ? rt.hp : (myChar.hp?.current ?? 0),
+          hpMax: rt && rt.hp_max > 0 ? rt.hp_max : (myChar.hp?.max ?? 0),
+          sanBase: typeof rt?.san === 'number' ? rt.san : (myChar.san?.current ?? 0),
+          sanMax: rt && rt.san_max ? rt.san_max : (myChar.san?.max ?? 99),
+          delta: loss,
+        });
+
+        await insertDiceLog({
+          room_id: currentRoom.id,
+          user_id: userId,
+          character_id: myCharacterId,
+          char_name: myChar.name,
+          msg_type: 'check',
+          label: req.label,
+          roll: result.roll,
+          target,
+          level: `${result.level} · 扣除理智 ${exprText} = ${loss} → SAN ${applied.san}/${applied.san_max}`,
+          payload: {
+            request_id: (req.payload?.request_id as string | undefined) ?? '',
+            san_check: true,
+            san_expr: exprText,
+            san_loss: loss,
+            san_after: applied.san,
+            san_max: applied.san_max,
+            ...(reqGroupId ? { group_id: reqGroupId, group_name: reqGroupName } : {}),
+          },
+        });
+        toast.success(`理智检定 ${result.level}，扣除 ${loss} 点理智（剩余 ${applied.san}）`);
+        return;
+      }
+
       await performCheck({
         label: req.label,
         target: resolveCheckTarget(myChar, req.label),
         characterId: myCharacterId,
         charName: myChar.name,
+        // 应答「心理学」检定：出目对掷骰者自身不可见，自动暗骰
+        hidden: req.label === '心理学',
+        // 心理学目的对全房公开
+        publicPurpose: req.label === '心理学',
         groupId: reqGroupId,
         groupName: reqGroupName,
         payload: { request_id: (req.payload?.request_id as string | undefined) ?? '' },
@@ -771,19 +1651,32 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
   // KP：发出检定请求
   const handleSendRequest = async () => {
     if (!reqLabel.trim()) { toast('请填写检定项目'); return; }
-    if (reqTargets.size === 0) { toast('请至少选择一名目标玩家'); return; }
+    if (reqTargets.size === 0) { toast('请至少选择一名目标角色'); return; }
     if (reqChannel !== 'public' && !reqGroup) {
       toast.error('该密聊群已不存在，请重新选择频道');
       return;
     }
+    // 理智检定：校验两档扣 San 骰表达式（最多 3 组）；成功档允许为 0
+    if (reqSanCheck) {
+      try {
+        rollSanExpr(reqSanSuccess);
+        rollSanExpr(reqSanFail);
+      } catch (err: any) {
+        toast.error(err.message || '扣 San 骰格式错误');
+        return;
+      }
+    }
     setReqBusy(true);
     try {
       await sendCheckRequest({
-        label: reqLabel,
+        label: reqSanCheck ? '理智' : reqLabel,
         targetUserIds: [...reqTargets],
         charName: kpSelectedCharName || '守秘人',
         groupId: reqGroup?.id ?? null,
         groupName: reqGroup?.name ?? null,
+        extraPayload: reqSanCheck
+          ? { san_check: true, san_success: reqSanSuccess || '0', san_fail: reqSanFail || '0' }
+          : undefined,
       });
       toast.success(reqGroup ? `检定请求已发到「${reqGroup.name}」` : '检定请求已发出');
       setRequestModalOpen(false);
@@ -852,11 +1745,15 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
 
   // diceLogs 新增且为近期掷出（30 秒时间窗口，避免重进房间时历史日志误弹）→ 入队弹出；
   // 笔记（note）为私有内容不弹提示
+  // KP 端跳过暗骰占位行（companion_for），仅弹真实 hidden 行；PL 端收不到 hidden 行，只弹占位行
   useEffect(() => {
     const now = Date.now();
     const fresh = diceLogs.filter(l =>
       l.msg_type !== 'note' &&
       l.msg_type !== 'request' &&
+      // 理智扣除只进消息栏，不弹悬浮窗
+      !l.payload?.san_check &&
+      !(isCreator && l.payload?.companion_for) &&
       !seenToastIdsRef.current.has(l.id) &&
       now - new Date(l.created_at).getTime() < 30000
     );
@@ -895,6 +1792,14 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           await deleteDiceLog(log.id);
           // postgres_changes DELETE 之外再加广播兜底，确保其它端实时移除
           await broadcastToRoom('dice_log_deleted', { id: log.id }).catch(() => {});
+          // 暗骰真实行被删除时，一并删除其 PL 端可见的占位行，避免残留「？？？」
+          if (log.msg_type === 'hidden') {
+            const companion = diceLogs.find(l => l.payload?.companion_for === log.id);
+            if (companion) {
+              await deleteDiceLog(companion.id).catch(() => {});
+              await broadcastToRoom('dice_log_deleted', { id: companion.id }).catch(() => {});
+            }
+          }
           toast.success('已删除');
         } catch (err: any) {
           toast.error(err.message || '删除失败');
@@ -1004,13 +1909,21 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
       if (log.msg_type === 'note') {
         return `[${time}] ${name} - 记录: ${log.level || ''}`;
       }
+      // 暗骰占位行（PL 端导出时可见）：仅显示 label（技能名或「暗骰」）与「？？？」
+      if (log.payload?.companion_for) {
+        return `[${time}] ${name} - ${log.label}: ${log.level || ''}`;
+      }
       if (log.msg_type === 'check' || log.msg_type === 'hidden') {
         return `[${time}] ${name} - ${log.label}: ${log.level || ''} (Roll:${log.roll ?? '-'}/${log.target ?? '-'})`;
       }
       if (log.msg_type === 'custom') {
         return `[${time}] ${name} - ${log.label}: ${log.level || ''} (总计:${log.roll ?? '-'})`;
       }
-      // damage / status / request 等文字类日志
+      // KP 手动数值变化：HP损失: 12 → 8（-1D6 = 4）
+      if (log.msg_type === 'damage') {
+        return `[${time}] ${name} - ${log.label}: ${log.level || ''}`;
+      }
+      // status / request 等文字类日志
       return `[${time}] ${name} - ${log.label || log.level || ''}`;
     }).join('\n');
 
@@ -1051,12 +1964,12 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
         : (currentRoom.members.find(m => m.user_id === log.user_id)?.profile?.display_name || '未知'));
   };
 
-  // 弹窗头像：角色发言/检定显示角色头像（PL 的 PC、KP 代掷的角色）；
-  // 角色无头像或未加载到时，兜底为发言人自己的用户头像，最终兜底全局默认头像
+  // 弹窗头像：有角色时只显示该角色（KPC / PC / NPC）的头像，角色未设头像则用全局默认头像；
+  // 仅「守秘人」等无角色的发言才兜底到发言人自己的用户头像
   const avatarForLog = (log: DiceLog): string | null => {
     if (log.character_id) {
       const char = allCharacters[log.character_id];
-      if (char?.avatar) return char.avatar;
+      return char?.avatar || DEFAULT_AVATAR;
     }
     const speaker = currentRoom?.members.find(m => m.user_id === log.user_id);
     return speaker?.profile?.avatar_url || DEFAULT_AVATAR;
@@ -1073,7 +1986,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
     const name = logSenderName(log);
 
     return (
-      <div className="dice-toast-in pointer-events-auto relative flex items-start gap-3">
+      <div key={log.id} className="dice-toast-in pointer-events-auto relative flex items-start gap-3">
         {/* 头像（圆角矩形；各层级均无头像时显示全局默认头像） */}
         <div className="h-[14vh] min-h-20 aspect-square rounded-2xl overflow-hidden border-2 border-slate-600 bg-slate-800 flex-shrink-0 shadow-xl">
           <img src={avatar || DEFAULT_AVATAR} alt="" className="w-full h-full object-cover" />
@@ -1105,7 +2018,13 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           </div>
 
           {/* 内容：发言/密聊显示正文；检定显示项目 + 出目 + 等级；其余类型显示描述 */}
-          {isCheckType && log.roll !== null ? (
+          {log.payload?.companion_for ? (
+            /* 暗骰占位行（PL 端弹窗；KP 端跳过占位行，弹真实 hidden 行） */
+            <div className="flex items-center justify-between gap-3">
+              <div className="font-bold text-base text-purple-300 min-w-0 truncate">{log.label}</div>
+              <div className="font-black text-lg italic text-purple-300 flex-shrink-0 tracking-wide">{log.level}</div>
+            </div>
+          ) : isCheckType && log.roll !== null && log.target !== null ? (
             <div className="flex items-baseline justify-between gap-3">
               <div className="font-bold text-base text-slate-100 min-w-0 truncate">{log.label}</div>
               <div className="font-mono text-xs text-slate-400 flex-shrink-0">
@@ -1113,10 +2032,11 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
               </div>
               <div className={`font-black text-lg italic flex-shrink-0 ${getLevelClass(log.level)}`}>{log.level}</div>
             </div>
-          ) : log.msg_type === 'custom' ? (
+          ) : log.msg_type === 'custom' || log.msg_type === 'hidden' ? (
+            /* 自由掷骰（含 KP 端暗骰）：布局一致，暗骰仅标题改紫色 */
             <div className="flex items-center justify-between gap-3 min-w-0">
               <div className="min-w-0">
-                <div className="font-bold text-base text-slate-100 truncate">{log.label}</div>
+                <div className={`font-bold text-base truncate ${log.msg_type === 'hidden' ? 'text-purple-300' : 'text-slate-100'}`}>{log.label}</div>
                 {/* 完整过程：2D6+1D4+2 = 3+2+2 = 9 */}
                 <div className="font-mono text-xs text-slate-400 truncate">{log.level}</div>
               </div>
@@ -1127,7 +2047,13 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
               {log.level}
             </div>
           ) : (
-            <div className="text-[15px] text-slate-200">{log.label || log.level}</div>
+            <div className="min-w-0">
+              <div className="text-[15px] text-slate-200">{log.label || log.level}</div>
+              {/* 数值变化等带明细的日志：追加一行「旧值 → 新值（过程）」 */}
+              {log.label && log.level && (
+                <div className="font-mono text-xs text-slate-400 truncate">{log.level}</div>
+              )}
+            </div>
           )}
         </div>
 
@@ -1197,7 +2123,13 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             {isWhisper && tone && <span className={tone.tag}>🤫 密聊·{log.label}</span>}
             {isSpeech && <span className="text-blue-400">💬 房间发言</span>}
             {isNote && <span className="text-cyan-600">📝 仅自己可见</span>}
-            {isRequest && <span className="text-amber-400">📣 检定请求</span>}
+            {isRequest && (
+              <span className="text-amber-400">
+                {log.payload?.combat_request ? '📝 战斗掷骰申请' : '📣 检定请求'}
+              </span>
+            )}
+            {log.payload?.combat_event && <span className="text-red-400">⚔ 战斗</span>}
+            {log.payload?.companion_for && <span className="text-purple-400">🎲 暗骰</span>}
           </div>
           <div className="text-[11px] font-black px-1.5 py-0.5 bg-slate-700/80 text-slate-300 rounded tracking-tight flex-shrink-0">
             {senderName}
@@ -1210,19 +2142,36 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             <div className="font-bold text-[14px] mb-1 text-amber-200">📣 {log.label}</div>
             <div className="text-[11px] text-amber-200/70">{log.level}</div>
           </>
-        ) : log.msg_type === 'hidden' ? (
-          /* KP 视角的暗骰行（PL 端 RLS 收不到 hidden 行） */
+        ) : log.payload?.companion_for ? (
+          /* 暗骰占位行（PL 端可见；KP 端已在 visibleDiceLogs 过滤，不渲染此分支） */
           <>
-            <div className="font-bold text-[14px] mb-1 text-purple-300">{log.label}</div>
-            <div className="flex items-baseline justify-between">
-              <div className="font-mono text-[11px] text-slate-500">
-                Roll: <b className="text-white">{log.roll}</b>/{log.target}
-              </div>
-              <div className={`font-black text-[14px] italic ${getLevelClass(log.level)}`}>
-                {log.level}
-              </div>
-            </div>
+            <div className="font-bold text-[15px] mb-1 text-purple-300">{log.label}</div>
+            <div className="font-black text-[15px] italic text-purple-300 tracking-wide">{log.level}</div>
           </>
+        ) : log.msg_type === 'hidden' ? (
+          /* KP 视角的暗骰行（PL 端 RLS 收不到 hidden 行）。
+             target 为 null = 自由掷骰暗骰：布局与非暗骰 custom 完全一致，仅标题改紫色 */
+          log.target === null ? (
+            <>
+              <div className="font-bold text-[15px] mb-1 text-purple-300">{log.label}</div>
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="font-mono text-[11px] text-slate-500 break-all min-w-0">{log.level}</div>
+                <div className="font-black text-[15px] text-cyan-300 flex-shrink-0">{log.roll}</div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="font-bold text-[14px] mb-1 text-purple-300">{log.label}</div>
+              <div className="flex items-baseline justify-between">
+                <div className="font-mono text-[11px] text-slate-500">
+                  Roll: <b className="text-white">{log.roll}</b>/{log.target}
+                </div>
+                <div className={`font-black text-[14px] italic ${getLevelClass(log.level)}`}>
+                  {log.level}
+                </div>
+              </div>
+            </>
+          )
         ) : isCheckType && log.roll !== null ? (
           <>
             <div className="font-bold text-[15px] mb-1 text-slate-200">{log.label}</div>
@@ -1241,6 +2190,17 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             <div className="flex items-baseline justify-between gap-2">
               <div className="font-mono text-[11px] text-slate-500 break-all min-w-0">{log.level}</div>
               <div className="font-black text-[15px] text-cyan-300 flex-shrink-0">{log.roll}</div>
+            </div>
+          </>
+        ) : log.msg_type === 'damage' ? (
+          /* KP 手动数值变化：项目 + 旧值→新值（变化过程）+ 变化量 */
+          <>
+            <div className="font-bold text-[15px] mb-1 text-red-200">{log.label}</div>
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="font-mono text-[11px] text-slate-500 break-all min-w-0">{log.level}</div>
+              <div className={`font-black text-[15px] flex-shrink-0 ${String(log.label).includes('损失') ? 'text-red-300' : 'text-emerald-300'}`}>
+                {log.roll}
+              </div>
             </div>
           </>
         ) : isWhisper ? (
@@ -1662,20 +2622,41 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                 {character && (
                   <div className="px-4 pb-3 pl-16">
                     <div
-                      className="flex items-center gap-2 mt-2 cursor-pointer hover:bg-slate-700/60 rounded-lg px-2 py-1.5 -mx-2 transition"
+                      className="mt-2 cursor-pointer hover:bg-slate-700/60 rounded-lg px-2 py-1.5 -mx-2 transition"
                       title="查看角色卡"
                       onClick={() => { if (character) setViewCard(character); }}
                     >
-                      <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold overflow-hidden ${
-                        isKP ? 'bg-purple-600' : 'bg-cyan-600'
-                      }`}>
-                        <img src={character.avatar || DEFAULT_AVATAR} alt="" className="w-full h-full object-cover" />
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold overflow-hidden flex-shrink-0 ${
+                          isKP ? 'bg-purple-600' : 'bg-cyan-600'
+                        }`}>
+                          <img src={character.avatar || DEFAULT_AVATAR} alt="" className="w-full h-full object-cover" />
+                        </div>
+                        <span className={`text-xs font-medium truncate ${
+                          isKP ? 'text-purple-300' : 'text-cyan-300'
+                        }`}>
+                          {character.name}
+                        </span>
                       </div>
-                      <span className={`text-xs font-medium truncate max-w-32 ${
-                        isKP ? 'text-purple-300' : 'text-cyan-300'
-                      }`}>
-                        {character.name}
-                      </span>
+                      {/* 运行时 HP（红）/ SAN（绿）：单独一行，避免挤压角色名 */}
+                      {(() => {
+                        const rt = runtimeStateOf(character.id);
+                        const hpCur = rt ? rt.hp : character.hp?.current;
+                        const hpMax = rt && rt.hp_max > 0 ? rt.hp_max : character.hp?.max;
+                        const sanCur = typeof rt?.san === 'number' ? rt.san : character.san?.current;
+                        const sanMax = rt?.san_max || character.san?.max || 99;
+                        if (hpCur === undefined && (sanCur === undefined || sanCur === null)) return null;
+                        return (
+                          <div className="flex items-center gap-2 mt-1 pl-10 font-mono text-[10px]">
+                            {hpCur !== undefined && hpCur !== null && (
+                              <span className="text-red-400">HP {hpCur}/{hpMax ?? 0}</span>
+                            )}
+                            {sanCur !== undefined && sanCur !== null && (
+                              <span className="text-emerald-300/90">SAN {sanCur}/{sanMax}</span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 )}
@@ -1782,44 +2763,66 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                         key={entry.id}
                         onClick={() => { if (isCreator && c) setViewCard(c); }}
                         title={isCreator ? '查看角色卡' : undefined}
-                        className={`group flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-800/60 transition ${
+                        className={`group px-2 py-1.5 rounded-lg hover:bg-slate-800/60 transition ${
                           isCreator ? 'cursor-pointer' : ''
                         } ${isCreator && !entry.visible ? 'opacity-55' : ''}`}
                       >
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-xs font-bold overflow-hidden flex-shrink-0 ${
-                          isMobSection ? 'bg-red-700' : 'bg-emerald-700'
-                        }`}>
-                          <img src={c.avatar || DEFAULT_AVATAR} alt="" className="w-full h-full object-cover" />
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-xs font-bold overflow-hidden flex-shrink-0 ${
+                            isMobSection ? 'bg-red-700' : 'bg-emerald-700'
+                          }`}>
+                            <img src={c.avatar || DEFAULT_AVATAR} alt="" className="w-full h-full object-cover" />
+                          </div>
+                          <span className="text-xs font-medium text-slate-300 truncate flex-1">
+                            {instanceLabel(entry)}
+                          </span>
+                          {isCreator ? (
+                            <>
+                              {/* 在场/不在场切换标识 */}
+                              <button
+                                onClick={e => { e.stopPropagation(); handleToggleNpcVisible(entry); }}
+                                disabled={npcOpBusy}
+                                title={entry.visible ? '点击设为不在场' : '点击设为在场'}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold flex-shrink-0 transition disabled:opacity-50 ${
+                                  entry.visible
+                                    ? 'bg-cyan-600/80 hover:bg-cyan-500 text-white'
+                                    : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
+                                }`}
+                              >
+                                {entry.visible ? '在场' : '不在场'}
+                              </button>
+                              {/* 悬停显示的删除 ×：在场角色点删除会被拦截提示 */}
+                              <button
+                                onClick={e => { e.stopPropagation(); handleRemoveNpcEntry(entry); }}
+                                disabled={npcOpBusy}
+                                title={entry.visible ? '在场角色不可移除，请先设为不在场' : '从房间移除'}
+                                className="w-4 h-4 flex items-center justify-center rounded-full text-[11px] leading-none text-slate-500 hover:text-red-400 hover:bg-slate-700 opacity-0 group-hover:opacity-100 transition flex-shrink-0 disabled:opacity-50"
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : null}
                         </div>
-                        <span className="text-xs font-medium text-slate-300 truncate flex-1">
-                          {instanceLabel(entry)}
-                        </span>
-                        {isCreator ? (
-                          <>
-                            {/* 在场/不在场切换标识 */}
-                            <button
-                              onClick={e => { e.stopPropagation(); handleToggleNpcVisible(entry); }}
-                              disabled={npcOpBusy}
-                              title={entry.visible ? '点击设为不在场' : '点击设为在场'}
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold flex-shrink-0 transition disabled:opacity-50 ${
-                                entry.visible
-                                  ? 'bg-cyan-600/80 hover:bg-cyan-500 text-white'
-                                  : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
-                              }`}
-                            >
-                              {entry.visible ? '在场' : '不在场'}
-                            </button>
-                            {/* 悬停显示的删除 ×：在场角色点删除会被拦截提示 */}
-                            <button
-                              onClick={e => { e.stopPropagation(); handleRemoveNpcEntry(entry); }}
-                              disabled={npcOpBusy}
-                              title={entry.visible ? '在场角色不可移除，请先设为不在场' : '从房间移除'}
-                              className="w-4 h-4 flex items-center justify-center rounded-full text-[11px] leading-none text-slate-500 hover:text-red-400 hover:bg-slate-700 opacity-0 group-hover:opacity-100 transition flex-shrink-0 disabled:opacity-50"
-                            >
-                              ×
-                            </button>
-                          </>
-                        ) : null}
+                        {/* 运行时 HP（红）/ SAN（绿）：单独一行，避免挤压名字；怪物不显示理智 */}
+                        {(() => {
+                          const rt = roomCharacterStates[`entry:${entry.id}`];
+                          const hpCur = rt ? rt.hp : c.hp?.current;
+                          const hpMax = rt && rt.hp_max > 0 ? rt.hp_max : c.hp?.max;
+                          const sanCur = typeof rt?.san === 'number' ? rt.san : c.san?.current;
+                          const sanMax = rt?.san_max || c.san?.max || 99;
+                          const showSan = !isMobSection && c.type !== 'mob';
+                          if (hpCur === undefined && (!showSan || sanCur === undefined || sanCur === null)) return null;
+                          return (
+                            <div className="flex items-center gap-2 mt-1 pl-10 font-mono text-[10px]">
+                              {hpCur !== undefined && hpCur !== null && (
+                                <span className="text-red-400">HP {hpCur}/{hpMax ?? 0}</span>
+                              )}
+                              {showSan && sanCur !== undefined && sanCur !== null && (
+                                <span className="text-emerald-300/90">SAN {sanCur}/{sanMax}</span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })}
@@ -1844,6 +2847,28 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             );
           })()}
         </div>
+
+        {/* 底部：战斗轮入口（仅 KP；按当前掷骰频道区分是否已在战斗中） */}
+        {isCreator && (
+          <div className="p-3 border-t border-slate-700 flex-shrink-0">
+            {!channelCombat ? (
+              <button
+                onClick={() => setCombatSetupOpen(true)}
+                title="开启战斗轮（仅 KP 可发起）"
+                className="w-full px-4 py-2.5 rounded-xl bg-red-950/60 border border-red-800/70 text-red-200 hover:bg-red-900/60 hover:text-white text-sm font-bold transition flex items-center justify-center gap-1.5"
+              >
+                <span>⚔</span> 启动战斗轮
+              </button>
+            ) : (
+              <span
+                title={combatScopeName ? `战斗轮仅密聊「${combatScopeName}」可见` : '公屏战斗轮进行中'}
+                className="w-full px-3 py-2 rounded-xl bg-red-950/70 border border-red-800 text-red-200 text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                ⚔ 战斗中{combatScopeName ? ' · 密聊' : ''}
+              </span>
+            )}
+          </div>
+        )}
       </aside>
 
       {/* 右侧主内容区域（min-h-0 配合根元素 h-screen，保证内部历史记录栏独立滚动） */}
@@ -1868,6 +2893,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             )}
           </div>
           <div className="flex items-center gap-3">
+            <ThemeToggle compact />
             {/* 点击房间号方框查看房间信息（房规），KP/PL 均可 */}
             <button
               onClick={() => setRulesInfoOpen(true)}
@@ -1924,6 +2950,159 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
               />
               {/* 轻遮罩：压暗四周，保证前景内容可读 */}
               <div className="absolute inset-0 bg-gradient-to-b from-slate-950/20 via-transparent to-slate-950/45 pointer-events-none" />
+
+              {/* 战斗中参战者头像：PC 左三分之一、NPC/KPC 中三分之一（上下两侧）、怪物 右三分之一 */}
+              {currentCombat && (() => {
+                const list = currentCombat.turn_order ?? [];
+                // 以 cid 生成稳定伪随机，避免每次渲染跳动
+                const seedOf = (s: string) =>
+                  [...s].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) % 9973, 7);
+                const place = (
+                  group: Combatant[],
+                  baseX: number,
+                  spanX: number,
+                  band: 'v' | 'split',
+                ) => group.map((c, i) => {
+                  const seed = seedOf(c.cid) + i * 53;
+                  const r1 = ((seed * 9301 + 49297) % 233280) / 233280;
+                  const r2 = (((seed + 31) * 9301 + 49297) % 233280) / 233280;
+                  // 横向：按序号铺开，再叠加抖动，避免整齐对齐
+                  const fx = group.length === 1 ? 0.45 : (i + 0.5) / group.length;
+                  const x = baseX + fx * spanX * 0.75 + (r1 - 0.5) * spanX * 0.35;
+                  // 纵向：左/右两侧自然错落；中间三分之三分上、下两侧
+                  const y = band === 'split'
+                    ? (i % 2 === 0 ? 10 + r2 * 24 : 60 + r2 * 22)
+                    : 14 + fx * 52 + (r2 - 0.5) * 14;
+                  return {
+                    c,
+                    x: Math.min(90, Math.max(2, x)),
+                    y: Math.min(80, Math.max(4, y)),
+                  };
+                });
+
+                const placed = [
+                  ...place(list.filter(c => c.kind === 'pc'), 4, 26, 'v'),
+                  ...place(list.filter(c => c.kind === 'npc' || c.kind === 'kpc'), 36, 28, 'split'),
+                  ...place(list.filter(c => c.kind === 'mob'), 70, 26, 'v'),
+                ];
+                if (placed.length === 0) return null;
+
+                return (
+                  <div className="absolute inset-0 pointer-events-none z-[5]">
+                    {/* 攻击 / 反击：流星式实线光束（一束光飞向目标，尾部渐隐）；闪避特效作用在头像上 */}
+                    {(() => {
+                      const fx = combatFx;
+                      if (!fx || fx.kind === 'dodge') return null;
+                      const a = placed.find(x => x.c.cid === fx.fromCid);
+                      const b = placed.find(x => x.c.cid === fx.toCid);
+                      if (!a || !b) return null;
+                      return (
+                        <div key={fx.id} className="absolute inset-0">
+                          <svg className="absolute inset-0 w-full h-full" aria-hidden>
+                            <defs>
+                              <linearGradient
+                                id={`combat-strike-grad-${fx.id}`}
+                                gradientUnits="userSpaceOnUse"
+                                x1={`${a.x}%`}
+                                y1={`${a.y}%`}
+                                x2={`${b.x}%`}
+                                y2={`${b.y}%`}
+                              >
+                                <stop offset="0%" stopColor="#fbbf24" stopOpacity="0" />
+                                <stop offset="55%" stopColor="#f59e0b" stopOpacity="0.8" />
+                                <stop offset="100%" stopColor="#fef3c7" stopOpacity="1" />
+                              </linearGradient>
+                            </defs>
+                            {/* 实线底光：整条指向线 */}
+                            <line
+                              x1={`${a.x}%`}
+                              y1={`${a.y}%`}
+                              x2={`${b.x}%`}
+                              y2={`${b.y}%`}
+                              stroke={`url(#combat-strike-grad-${fx.id})`}
+                              strokeWidth={3.5}
+                              strokeOpacity={0.4}
+                              strokeLinecap="round"
+                              className="combat-strike-base"
+                            />
+                            {/* 流星脉冲：光束沿实线飞向目标，尾部渐淡 */}
+                            <line
+                              x1={`${a.x}%`}
+                              y1={`${a.y}%`}
+                              x2={`${b.x}%`}
+                              y2={`${b.y}%`}
+                              pathLength={100}
+                              stroke={`url(#combat-strike-grad-${fx.id})`}
+                              strokeWidth={6}
+                              strokeLinecap="round"
+                              strokeDasharray="26 74"
+                              className="combat-strike-meteor"
+                            />
+                          </svg>
+                          {/* 命中点的冲击光晕（对齐光束抵达时刻） */}
+                          <span
+                            className="combat-strike-impact absolute w-12 h-12 rounded-full border-2 border-amber-200/90"
+                            style={{ left: `${b.x}%`, top: `${b.y}%` }}
+                          />
+                        </div>
+                      );
+                    })()}
+                    {placed.map(({ c, x, y }) => {
+                      const active = c.cid === list[currentCombat.current_index]?.cid;
+                      const pct = c.hpMax > 0 ? Math.max(0, Math.min(100, (c.hp / c.hpMax) * 100)) : 0;
+                      // 闪避特效：受击方头像虚化 + 半透明约 2.6 秒
+                      const dodging = combatFx?.kind === 'dodge' && combatFx.fromCid === c.cid;
+                      return (
+                        <div
+                          key={c.cid}
+                          className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-1"
+                          style={{ left: `${x}%`, top: `${y}%` }}
+                        >
+                          <div className="relative">
+                            {/* 当前行动者：外圈呼吸光晕（在圆形框外，不被裁切） */}
+                            {active && c.status !== 'dead' && (
+                              <span className="pointer-events-none absolute -inset-2 rounded-full bg-amber-300/45 blur-md animate-pulse" />
+                            )}
+                            <div
+                              className={`relative rounded-full overflow-hidden border-2 shadow-2xl ${
+                                c.status === 'dead'
+                                  ? 'border-slate-700 grayscale opacity-50'
+                                  : active
+                                    ? 'border-amber-200'
+                                    : 'border-slate-400/70'
+                              }`}
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                key={dodging ? combatFx?.id : 'avatar'}
+                                src={c.avatar || DEFAULT_AVATAR}
+                                alt={c.name}
+                                className={`w-[clamp(3rem,6.5vw,6.5rem)] h-[clamp(3rem,6.5vw,6.5rem)] object-cover select-none ${
+                                  dodging ? 'combat-dodge-ghost' : ''
+                                }`}
+                                draggable={false}
+                              />
+                              {/* 内圈呼吸描边 + 柔光 */}
+                              {active && c.status !== 'dead' && (
+                                <span
+                                  className="pointer-events-none absolute inset-0 rounded-full border-[3px] border-amber-100/90 animate-pulse"
+                                  style={{ boxShadow: 'inset 0 0 20px 4px rgba(253, 230, 138, 0.55)' }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-950/70 backdrop-blur-sm text-[10px] font-bold text-slate-200 max-w-[7rem] truncate">
+                            {c.name}
+                          </span>
+                          <div className="w-[clamp(3rem,6.5vw,6.5rem)] h-1 rounded-full bg-black/60 overflow-hidden">
+                            <div className="h-full bg-red-500 transition-all" style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
             {/* KP 快捷操作：背景图库 / 移除当前背景 */}
             {isCreator && (
@@ -2164,27 +3343,70 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                 <input
                   autoFocus
                   type="text"
-                  value={reqLabel}
+                  value={reqSanCheck ? '理智' : reqLabel}
+                  disabled={reqSanCheck}
                   onChange={e => setReqLabel(e.target.value)}
                   onKeyDown={e => { if (e.key === 'Enter') handleSendRequest(); }}
                   placeholder="如：聆听 / 侦查 / 理智"
-                  className="mt-1.5 w-full bg-slate-900/70 border border-slate-700 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-amber-500 transition"
+                  className="mt-1.5 w-full bg-slate-900/70 border border-slate-700 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-amber-500 transition disabled:opacity-60"
                 />
                 <p className="mt-1 text-[10px] text-slate-500">玩家端目标值自动取自各自角色卡；卡上没有该技能的玩家将无法应答。过或没过由你自行判断。</p>
+
+                {/* 理智检定（San Check）：成功 / 失败两档扣 San 骰，应答后自动结算 */}
+                <label className="mt-3 flex items-center gap-2 text-sm text-amber-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={reqSanCheck}
+                    onChange={e => {
+                      setReqSanCheck(e.target.checked);
+                      if (e.target.checked) setReqLabel('理智');
+                    }}
+                    className="accent-amber-500"
+                  />
+                  理智检定（San Check，自动扣理智）
+                </label>
+                {reqSanCheck && (
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">成功扣除</label>
+                      <input
+                        type="text"
+                        value={reqSanSuccess}
+                        onChange={e => setReqSanSuccess(e.target.value)}
+                        placeholder="0 或 1D6"
+                        className="mt-1 w-full bg-slate-900/70 border border-slate-700 rounded-xl px-3 py-2 text-sm outline-none focus:border-amber-500 transition"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">失败扣除</label>
+                      <input
+                        type="text"
+                        value={reqSanFail}
+                        onChange={e => setReqSanFail(e.target.value)}
+                        placeholder="1D10"
+                        className="mt-1 w-full bg-slate-900/70 border border-slate-700 rounded-xl px-3 py-2 text-sm outline-none focus:border-amber-500 transition"
+                      />
+                    </div>
+                    <p className="col-span-2 text-[10px] text-slate-500">
+                      格式：1D6 / 1D10 / 1D6+1D4+2（最多 3 组骰子相加）；成功档填 0 表示不扣。
+                    </p>
+                  </div>
+                )}
               </div>
 
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
-                  目标玩家（{reqChannel === 'public' ? '默认全选' : '仅该群可发言成员'}）
+                  目标角色（{reqChannel === 'public' ? '默认全选' : '仅该群可发言成员'}）
                 </label>
                 <div className="mt-1.5 flex flex-col gap-1 max-h-36 overflow-y-auto">
                   {reqCandidates.length === 0 && (
                     <p className="text-[11px] text-slate-500 italic py-2">
-                      该密聊群没有可应答的 PL（可能均已被禁言）。
+                      该密聊群没有可应答的角色（可能均已被禁言）。
                     </p>
                   )}
                   {reqCandidates.map(m => {
                     const muted = !!reqGroup && !reqGroupSpeakableIds.has(m.user_id);
+                    const charName = allCharacters[m.character_id ?? '']?.name;
                     return (
                       <label
                         key={m.user_id}
@@ -2199,7 +3421,10 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                           onChange={() => toggleReqTarget(m.user_id)}
                           className="accent-amber-500"
                         />
-                        <span className="truncate">{m.profile?.display_name || '未知玩家'}</span>
+                        <span className="truncate">
+                          {charName || '（未绑定角色）'}
+                          <span className="text-slate-500">（{m.profile?.display_name || '未知玩家'}）</span>
+                        </span>
                         {m.status === 'detached' && <span className="text-[10px] text-slate-500 flex-shrink-0">（暂离）</span>}
                         {muted && <span className="text-[10px] text-slate-600 flex-shrink-0">（已禁言，无法应答）</span>}
                       </label>
@@ -2231,8 +3456,83 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           />
         )}
 
-        {/* 底部掷骰面板（悬浮窗）：贴页面下方、避开左侧角色栏与右侧历史记录列；内容单行排布，不做内部滚动 */}
-        <div className="fixed left-[19rem] right-[24rem] bottom-4 z-30 h-[25vh] min-h-[13rem] rounded-2xl border border-slate-700 bg-slate-900/85 backdrop-blur shadow-2xl p-4 flex flex-col gap-3 overflow-hidden">
+        {/* 战斗轮：KP 开启弹窗（参战角色 + 行动顺序 + 战斗频道） */}
+        {isCreator && combatSetupOpen && (
+          <CombatSetupModal
+            candidates={combatCandidates}
+            groups={privateGroups}
+            defaultScope={rollChannel}
+            onClose={() => setCombatSetupOpen(false)}
+            onStart={handleStartCombat}
+          />
+        )}
+
+        {/* 战斗轮：每轮结束后的行动顺序确认（默认重新按敏捷排序） */}
+        {isCreator && combatOrderOpen && currentCombat && (
+          <CombatOrderModal
+            session={currentCombat}
+            onConfirm={handleConfirmCombatOrder}
+            onClose={() => setCombatOrderOpen(false)}
+          />
+        )}
+
+        {/* 底部掷骰面板（悬浮窗）：战斗轮进行中替换为战斗工作台（暗红底、操作精简），否则显示常规掷骰面板 */}
+        {currentCombat ? (
+          <div
+            ref={rollPanelRef}
+            style={rollPanelH !== null ? { height: rollPanelH } : undefined}
+            className={`fixed left-[19rem] right-[24rem] bottom-4 z-40 rounded-2xl border border-red-900/80 bg-[#2a1114]/95 backdrop-blur shadow-2xl px-3 pb-3 pt-5 overflow-hidden ${rollPanelH === null ? 'h-[25vh] min-h-[13rem]' : ''}`}
+          >
+            {/* 拖动调节高度 + 还原 */}
+            <div
+              onMouseDown={handlePanelDragStart}
+              title="拖动调节高度（最高半屏）"
+              className="absolute top-0 left-0 right-0 h-4 cursor-ns-resize flex items-center justify-center group z-20"
+            >
+              <div className="w-16 h-1 rounded-full bg-red-300/40 group-hover:bg-red-300/80 transition" />
+            </div>
+            {rollPanelH !== null && (
+              <button
+                onClick={() => setRollPanelH(null)}
+                className="absolute top-0.5 right-2 z-20 text-[10px] leading-none px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 border border-slate-600 text-slate-300 hover:text-white transition"
+              >
+                ↺ 还原
+              </button>
+            )}
+            <CombatWorkbench
+              session={currentCombat}
+              allCharacters={charactersWithMods}
+              myCharacterId={myCharacterId}
+              userId={userId}
+              displayName={displayName}
+              isCreator={!!isCreator}
+              scopeGroupName={combatScopeName}
+              onEndCombat={handleEndCombat}
+              onOpenOrderConfirm={() => setCombatOrderOpen(true)}
+            />
+          </div>
+        ) : (
+        <div
+          ref={rollPanelRef}
+          style={rollPanelH !== null ? { height: rollPanelH } : undefined}
+          className={`fixed left-[19rem] right-[24rem] bottom-4 z-40 rounded-2xl border border-slate-700 bg-slate-900/95 backdrop-blur shadow-2xl px-4 pb-4 pt-5 flex flex-col gap-3 overflow-hidden ${rollPanelH === null ? 'h-[25vh] min-h-[13rem]' : ''}`}
+        >
+          {/* 拖动调节高度 + 还原 */}
+          <div
+            onMouseDown={handlePanelDragStart}
+            title="拖动调节高度（最高半屏）"
+            className="absolute top-0 left-0 right-0 h-4 cursor-ns-resize flex items-center justify-center group z-20"
+          >
+            <div className="w-16 h-1 rounded-full bg-slate-400/40 group-hover:bg-slate-300/80 transition" />
+          </div>
+          {rollPanelH !== null && (
+            <button
+              onClick={() => setRollPanelH(null)}
+              className="absolute top-0.5 right-2 z-20 text-[10px] leading-none px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 border border-slate-600 text-slate-300 hover:text-white transition"
+            >
+              ↺ 还原
+            </button>
+          )}
           {/* 页签行 */}
           <div className="flex items-center gap-3 flex-shrink-0">
             <div className="flex gap-1 p-1 bg-slate-800/80 rounded-xl">
@@ -2257,6 +3557,19 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
               >
                 🎲 自由掷骰
               </button>
+              {/* 数值变化：仅 KP（手动调整房间内角色的 HP / MP / SAN / LUCK） */}
+              {isCreator && statTargets.length > 0 && (
+                <button
+                  onClick={() => setRollTab('damage')}
+                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition ${
+                    rollTab === 'damage'
+                      ? 'bg-cyan-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  💥 数值变化
+                </button>
+              )}
             </div>
             {isCreator && !kpCanCheck && (
               <p className="text-[11px] text-amber-500/80 leading-tight">
@@ -2270,7 +3583,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                 title="要求玩家进行某项检定"
                 className="ml-auto px-4 py-1.5 rounded-xl bg-amber-600/20 border border-amber-700/60 text-amber-300 hover:bg-amber-600/30 text-xs font-bold transition flex-shrink-0"
               >
-                📣 请求检定
+                📣 发布检定
               </button>
             )}
           </div>
@@ -2311,7 +3624,40 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                     </span>
                   </div>
                 )}
-                <div className="ml-auto">{rollChannelSelect}</div>
+                <div className="ml-auto flex items-center gap-2">
+                  {/* KP 暗骰开关：勾选后该次检定具体出目仅 KP 可见，其他玩家看到「？？？」 */}
+                  {isCreator && (
+                    <div className="flex items-center gap-2">
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-bold text-purple-300 hover:text-purple-200 transition">
+                        <input
+                          type="checkbox"
+                          checked={darkCheck}
+                          onChange={e => {
+                            const next = e.target.checked;
+                            setDarkCheck(next);
+                            // 勾选暗骰时：心理学默认公开掷骰目的，其他默认不公开
+                            if (next) setDarkCheckPublic(checkLabel === '心理学');
+                          }}
+                          className="w-3.5 h-3.5 accent-purple-500"
+                        />
+                        暗骰
+                      </label>
+                      {/* 勾选暗骰后才显示"公开掷骰目的" */}
+                      {darkCheck && (
+                        <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-bold text-purple-400/80 hover:text-purple-300 transition">
+                          <input
+                            type="checkbox"
+                            checked={darkCheckPublic}
+                            onChange={e => setDarkCheckPublic(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-purple-500"
+                          />
+                          公开掷骰目的
+                        </label>
+                      )}
+                    </div>
+                  )}
+                  {rollChannelSelect}
+                </div>
               </div>
               {/* 第二行：搜索 + 三档数值 + 掷骰 */}
               <div className="flex items-center gap-2">
@@ -2411,6 +3757,37 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                   onKeyDown={e => { if (e.key === 'Enter') handleFreeRoll(); }}
                 />
                 {rollChannelSelect}
+                {/* KP 暗骰开关：勾选后该次自由掷骰具体出目仅 KP 可见 */}
+                {isCreator && (
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-bold text-purple-300 hover:text-purple-200 transition">
+                      <input
+                        type="checkbox"
+                        checked={darkFree}
+                        onChange={e => {
+                          const next = e.target.checked;
+                          setDarkFree(next);
+                          // 自由掷骰暗骰默认不公开掷骰目的
+                          if (next) setDarkFreePublic(false);
+                        }}
+                        className="w-3.5 h-3.5 accent-purple-500"
+                      />
+                      暗骰
+                    </label>
+                    {/* 勾选暗骰后才显示"公开掷骰目的" */}
+                    {darkFree && (
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none text-[11px] font-bold text-purple-400/80 hover:text-purple-300 transition">
+                        <input
+                          type="checkbox"
+                          checked={darkFreePublic}
+                          onChange={e => setDarkFreePublic(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-purple-500"
+                        />
+                        公开掷骰目的
+                      </label>
+                    )}
+                  </div>
+                )}
                 <button
                   onClick={handleFreeRoll}
                   className="px-6 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 font-bold text-sm transition active:scale-[0.99] flex-shrink-0"
@@ -2462,6 +3839,347 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
               </div>
             </div>
           )}
+
+          {/* 数值变化（仅 KP）：目标角色 + 模式（数值 / 技能 / 武器 / 物品） */}
+          {rollTab === 'damage' && isCreator && (
+            <div className={`flex-1 min-h-0 flex flex-col justify-center gap-2 ${vcMode === 'stat' ? 'overflow-y-auto' : 'overflow-visible'}`}>
+              {/* 第一行：目标角色 + 模式 + 当前值 */}
+              <div className="flex items-center gap-2">
+                <select
+                  value={vcTarget?.cid ?? ''}
+                  onChange={e => setVcTargetCid(e.target.value)}
+                  className="w-40 flex-shrink-0 bg-slate-900/70 border border-slate-700 rounded-xl px-2.5 py-2 text-sm outline-none focus:border-cyan-500"
+                >
+                  {statTargets.map(t => (
+                    <option key={t.cid} value={t.cid}>{t.name}</option>
+                  ))}
+                </select>
+                <div className="flex gap-1 p-1 bg-slate-800/80 rounded-xl flex-shrink-0">
+                  {([
+                    { key: 'stat', label: '数值' },
+                    { key: 'skill', label: '技能' },
+                    { key: 'weapon', label: '武器' },
+                    { key: 'item', label: '物品' },
+                  ] as const).map(m => (
+                    <button
+                      key={m.key}
+                      onClick={() => setVcMode(m.key)}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                        vcMode === m.key ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="ml-auto flex-shrink-0 text-sm font-mono text-slate-300 bg-slate-800/60 border border-slate-700 rounded-xl px-2.5 py-1.5 whitespace-nowrap">
+                  {vcMode === 'stat' && (
+                    <>
+                      {vcStat.toUpperCase()} <b className="text-white">{vcCurrent.cur}</b>
+                      <span className="text-slate-500"> / {vcCurrent.max}</span>
+                    </>
+                  )}
+                  {vcMode === 'skill' && (vcSkillItem ? (
+                    <>
+                      {vcSkillItem.name} <b className="text-white">{vcSkillItem.base + vcSkillItem.mod}</b>
+                      {vcSkillItem.mod !== 0 && (
+                        <span className={vcSkillItem.mod > 0 ? 'text-emerald-400' : 'text-red-400'}>
+                          {' '}（{vcSkillItem.mod > 0 ? '+' : ''}{vcSkillItem.mod}）
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-slate-500">无技能</span>
+                  ))}
+                  {vcMode === 'weapon' && (
+                    <>临时武器 <b className="text-white">{vcExtraWeapons.length}</b> 件</>
+                  )}
+                  {vcMode === 'item' && (
+                    <>随身物品 <b className="text-white">{vcExtraItems.length}</b> 件</>
+                  )}
+                </div>
+              </div>
+
+              {/* —— 数值模式：属性选择 + 骰子组 / 加值 / 固定值 + 减少·恢复 —— */}
+              {vcMode === 'stat' && (
+                <>
+                  {/* 第二行：数值类型 + 骰子组 / 加值 / 固定值（填写固定值后忽略骰子） */}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex gap-1 p-1 bg-slate-800/80 rounded-xl flex-shrink-0">
+                      {(['hp', 'mp', 'san', 'luck'] as const).map(k => {
+                        // 怪物没有幸运值（与单机版一致）
+                        const disabled = k === 'luck' && vcTarget?.kind === 'mob';
+                        return (
+                          <button
+                            key={k}
+                            disabled={disabled}
+                            onClick={() => setVcStat(k)}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                              vcStat === k ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                            } ${disabled ? 'opacity-30 cursor-not-allowed' : ''}`}
+                          >
+                            {k.toUpperCase()}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex-shrink-0 ml-1">骰子</span>
+                    {vcDiceGroups.map((group, index) => (
+                      <div key={index} className="flex items-center gap-1">
+                        {index > 0 && <span className="font-black text-cyan-400/80">+</span>}
+                        <input
+                          type="number"
+                          min={1}
+                          className="w-12 h-9 text-center text-sm font-black bg-slate-900/70 border border-slate-700 rounded-xl outline-none focus:border-cyan-500"
+                          value={group.count}
+                          onChange={e => updateVcGroup(index, 'count', Number(e.target.value))}
+                        />
+                        <span className="font-serif italic text-sm text-slate-500">D</span>
+                        <input
+                          type="number"
+                          min={1}
+                          className="w-12 h-9 text-center text-sm font-black bg-slate-900/70 border border-slate-700 rounded-xl outline-none focus:border-cyan-500"
+                          value={group.sides}
+                          onChange={e => updateVcGroup(index, 'sides', Number(e.target.value))}
+                          onKeyDown={e => { if (e.key === 'Enter') handleValueChange(true); }}
+                        />
+                        {vcDiceGroups.length > 1 && (
+                          <button
+                            onClick={() => removeVcGroup(index)}
+                            className="text-slate-500 hover:text-red-400 px-0.5 text-sm"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {vcDiceGroups.length < 3 && (
+                      <button
+                        onClick={addVcGroup}
+                        className="px-2 py-1 border border-dashed border-slate-700 rounded-lg text-slate-500 hover:text-cyan-400 text-[10px] font-bold"
+                      >
+                        +
+                      </button>
+                    )}
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex-shrink-0 ml-1">加值</span>
+                    <input
+                      type="number"
+                      className="w-14 h-9 text-center text-sm font-bold bg-slate-900/70 border border-slate-700 rounded-xl outline-none focus:border-cyan-500"
+                      value={vcBonus}
+                      onChange={e => setVcBonus(e.target.value === '' ? 0 : Number(e.target.value))}
+                    />
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex-shrink-0 ml-1">固定</span>
+                    <input
+                      type="number"
+                      placeholder="留空"
+                      title="填写固定值后忽略上面的骰子组"
+                      className="w-16 h-9 text-center text-sm font-bold text-cyan-300 bg-slate-900/70 border border-cyan-800/70 rounded-xl outline-none focus:border-cyan-500 placeholder:text-slate-600"
+                      value={vcFixed}
+                      onChange={e => setVcFixed(e.target.value === '' ? '' : Number(e.target.value))}
+                    />
+                  </div>
+
+                  {/* 第三行：减少 / 恢复 */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      disabled={vcBusy || !vcTarget || (vcStat === 'luck' && vcTarget?.kind === 'mob')}
+                      onClick={() => handleValueChange(true)}
+                      className="h-9 rounded-xl bg-slate-800 border border-slate-700 text-red-300 hover:bg-red-900/70 hover:border-red-700 hover:text-white text-sm font-bold transition active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      减少 {vcStat.toUpperCase()}
+                    </button>
+                    <button
+                      disabled={vcBusy || !vcTarget || (vcStat === 'luck' && vcTarget?.kind === 'mob')}
+                      onClick={() => handleValueChange(false)}
+                      className="h-9 rounded-xl bg-slate-800 border border-slate-700 text-emerald-300 hover:bg-emerald-900/70 hover:border-emerald-700 hover:text-white text-sm font-bold transition active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      恢复 {vcStat.toUpperCase()}
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* —— 技能模式：临时增减技能 / 属性数值 —— */}
+              {vcMode === 'skill' && (
+                <>
+                  <div className="flex items-center gap-2">
+                    {/* 模糊搜索：输入即筛，候选从目标角色的属性 + 技能中匹配（与掷骰面板一致） */}
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        type="text"
+                        placeholder={vcSkillOptions.length === 0 ? '该角色没有可调整的技能' : '搜索技能或属性，如：侦查'}
+                        disabled={vcSkillOptions.length === 0}
+                        className="w-full bg-slate-900/70 border border-slate-700 rounded-xl px-3 py-2 text-sm outline-none focus:border-cyan-500 transition disabled:opacity-40"
+                        value={vcSkillSearch}
+                        onFocus={() => setVcSkillFocused(true)}
+                        onBlur={() => setVcSkillFocused(false)}
+                        onChange={e => {
+                          const v = e.target.value;
+                          setVcSkillSearch(v);
+                          // 输入内容与已选技能不一致时清空选择，避免用旧技能做调整
+                          if (v.trim() !== vcSkill) setVcSkill('');
+                        }}
+                        onKeyDown={e => {
+                          if (e.key !== 'Enter') return;
+                          if (!vcSkillItem && filteredVcSkills.length > 0) {
+                            const first = filteredVcSkills[0];
+                            setVcSkill(first.name);
+                            setVcSkillSearch(first.name);
+                            return;
+                          }
+                          if (vcSkillItem) handleSkillMod(1);
+                        }}
+                      />
+                      {/* 上拉候选列表：仅在输入框有文字且聚焦时展开 */}
+                      {vcSkillFocused && vcSkillSearch.trim() !== '' && filteredVcSkills.length > 0 && (
+                        <div className="absolute bottom-full mb-2 left-0 right-0 max-h-48 overflow-y-auto bg-slate-800/95 border border-slate-700 rounded-xl shadow-2xl shadow-black/50 z-50 py-1">
+                          {filteredVcSkills.map(o => (
+                            <button
+                              key={o.name}
+                              // onMouseDown 抢在输入框 blur 之前完成选中
+                              onMouseDown={e => {
+                                e.preventDefault();
+                                setVcSkill(o.name);
+                                setVcSkillSearch(o.name);
+                              }}
+                              className={`w-full flex items-center justify-between px-3 py-2 text-sm transition ${
+                                vcSkill === o.name
+                                  ? 'bg-cyan-950/60 text-cyan-200'
+                                  : 'text-slate-200 hover:bg-slate-700/80'
+                              }`}
+                            >
+                              <span className="font-bold truncate">{o.name}</span>
+                              <span className="font-mono text-cyan-300 flex-shrink-0 ml-3">
+                                {o.base + o.mod}
+                                {o.mod !== 0 && (
+                                  <span className={o.mod > 0 ? 'text-emerald-400' : 'text-red-400'}>
+                                    （{o.mod > 0 ? '+' : ''}{o.mod}）
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex-shrink-0">调整量</span>
+                    <input
+                      type="number"
+                      min={1}
+                      className="w-16 h-9 text-center text-sm font-bold bg-slate-900/70 border border-slate-700 rounded-xl outline-none focus:border-cyan-500"
+                      value={vcSkillDelta}
+                      onChange={e => setVcSkillDelta(e.target.value === '' ? 0 : Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      disabled={vcBusy || !vcTarget || !vcSkillItem}
+                      onClick={() => handleSkillMod(-1)}
+                      className="h-9 rounded-xl bg-slate-800 border border-slate-700 text-red-300 hover:bg-red-900/70 hover:border-red-700 hover:text-white text-sm font-bold transition active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      降低 {vcSkillItem?.name ?? '技能'}
+                    </button>
+                    <button
+                      disabled={vcBusy || !vcTarget || !vcSkillItem}
+                      onClick={() => handleSkillMod(1)}
+                      className="h-9 rounded-xl bg-slate-800 border border-slate-700 text-emerald-300 hover:bg-emerald-900/70 hover:border-emerald-700 hover:text-white text-sm font-bold transition active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      提高 {vcSkillItem?.name ?? '技能'}
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* —— 武器模式：临时发放 / 收回 —— */}
+              {vcMode === 'weapon' && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setGrantWeaponOpen(true)}
+                      disabled={!vcTarget}
+                      className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold transition disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                    >
+                      ＋ 发放武器…
+                    </button>
+                    <span className="text-[10px] text-slate-500 leading-tight">
+                      发放的武器只在本房间生效（不回写角色卡），战斗轮中可直接选用
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap min-h-9">
+                    {vcExtraWeapons.length === 0 ? (
+                      <span className="text-[11px] text-slate-600 italic">暂无临时发放的武器</span>
+                    ) : (
+                      vcExtraWeapons.map(w => (
+                        <span
+                          key={w.id || w.name}
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/80 border border-cyan-900/70 text-[11px]"
+                        >
+                          <span className="font-bold text-cyan-200">{w.name}</span>
+                          <span className="font-mono text-slate-400">{weaponDamageText(w)}</span>
+                          <button
+                            onClick={() => handleRemoveWeapon(w.id || '', w.name)}
+                            disabled={weaponBusy || !w.id}
+                            title="收回该武器"
+                            className="text-slate-500 hover:text-red-400 disabled:opacity-40"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* —— 物品模式：给 PC / KPC 临时发放随身物品 —— */}
+              {vcMode === 'item' && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder={vcCanGrantItem ? '物品名称，如：手电筒（回车发放）' : '随身物品只能发放给 PC / KPC'}
+                      disabled={!vcCanGrantItem}
+                      className="flex-1 min-w-0 bg-slate-900/70 border border-slate-700 rounded-xl px-3 py-2 text-sm outline-none focus:border-cyan-500 transition disabled:opacity-40 placeholder:text-slate-600"
+                      value={vcItemText}
+                      onChange={e => setVcItemText(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') handleGrantItem(); }}
+                    />
+                    <button
+                      onClick={handleGrantItem}
+                      disabled={itemBusy || !vcTarget || !vcCanGrantItem || !vcItemText.trim()}
+                      className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold transition disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                    >
+                      发放
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap min-h-9">
+                    {vcExtraItems.length === 0 ? (
+                      <span className="text-[11px] text-slate-600 italic">
+                        {vcCanGrantItem ? '暂无临时发放的随身物品' : 'NPC / 怪物没有随身物品栏'}
+                      </span>
+                    ) : (
+                      vcExtraItems.map(it => (
+                        <span
+                          key={it}
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/80 border border-cyan-900/70 text-[11px]"
+                        >
+                          <span className="text-cyan-200">{it}</span>
+                          <button
+                            onClick={() => handleRemoveItem(it)}
+                            disabled={itemBusy}
+                            title="收回该物品"
+                            className="text-slate-500 hover:text-red-400 disabled:opacity-40"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
             </div>
 
             {/* 右栏：检定请求区（KP 看进度并管理，PL 看自己的待办并应答） */}
@@ -2503,20 +4221,30 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                     {p.done && ' · 已全部掷骰'}
                   </div>
 
-                  {/* PL：已应答显示自己的结果，未应答时显示掷骰按钮 */}
+                  {/* PL：已应答显示自己的结果，未应答时显示掷骰按钮；
+                      暗骰应答（如心理学）出目对自身不可见，仅提示"已暗骰应答" */}
                   {!isCreator && (
-                    p.byUser.has(userId) ? (
-                      <div className={`text-[11px] font-bold ${p.isSuccess(p.byUser.get(userId)!) ? 'text-emerald-400' : 'text-red-400'}`}>
-                        我的出目 {p.byUser.get(userId)!.roll} · {p.byUser.get(userId)!.level}
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => handleAnswerRequest(req)}
-                        className="px-2 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold transition flex-shrink-0"
-                      >
-                        掷骰应答
-                      </button>
-                    )
+                    (() => {
+                      const myLog = p.byUser.get(userId);
+                      if (!myLog) {
+                        return (
+                          <button
+                            onClick={() => handleAnswerRequest(req)}
+                            className="px-2 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold transition flex-shrink-0"
+                          >
+                            掷骰应答
+                          </button>
+                        );
+                      }
+                      const isDarkAns = !!myLog.payload?.companion_for;
+                      return isDarkAns ? (
+                        <div className="text-[11px] font-bold text-purple-300">已暗骰应答（结果仅 KP 可见）</div>
+                      ) : (
+                        <div className={`text-[11px] font-bold ${p.isSuccess(myLog) ? 'text-emerald-400' : 'text-red-400'}`}>
+                          我的出目 {myLog.roll} · {myLog.level}
+                        </div>
+                      );
+                    })()
                   )}
 
                   {/* KP：各目标玩家的应答明细 */}
@@ -2524,6 +4252,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                     <div className="flex flex-col gap-0.5">
                       {p.targetIds.map(uid => {
                         const log = p.byUser.get(uid);
+                        const needMe = uid === userId && !log;
                         return (
                           <div key={uid} className="flex items-center justify-between gap-2 text-[11px] min-w-0">
                             <span className="text-slate-300 truncate">{memberNameOf(uid)}</span>
@@ -2531,6 +4260,13 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
                               <span className={`font-bold flex-shrink-0 ${p.isSuccess(log) ? 'text-emerald-400' : 'text-red-400'}`}>
                                 {log.roll} {log.level}
                               </span>
+                            ) : needMe ? (
+                              <button
+                                onClick={() => handleAnswerRequest(req)}
+                                className="px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-[10px] font-bold flex-shrink-0"
+                              >
+                                掷骰应答
+                              </button>
                             ) : (
                               <span className="text-slate-600 flex-shrink-0">未掷</span>
                             )}
@@ -2544,6 +4280,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
             </div>
           </div>
         </div>
+        )}
       </div>
 
       {/* 掷骰结果 / 发言悬浮弹窗：掷骰框上方锚定堆叠——新弹窗入队把先出现的顶上去，
@@ -2670,6 +4407,33 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
       {/* 角色卡查看浮窗：点击左侧角色栏的 PC/NPC/怪物打开（NPC/怪物仅 KP 可打开）。
           PC 卡：KP 端带揭示控件；其他 PL 端按房规 + 已揭示分区过滤；自己的卡完整可见 */}
       {viewCard && (() => {
+        // 战斗中受到伤害 / San Check 扣减 / KP 手动数值变化都写入房间运行时状态：
+        // 弹窗里的 HP / MP / SAN / LUCK 以运行时状态为准，不回写角色卡设定
+        const rt = runtimeStateOf(viewCard.id);
+        const combatant = latestCombatantOf(viewCard.id);
+        const hpCur = rt ? rt.hp : combatant?.hp;
+        const hpMaxRuntime = rt && rt.hp_max > 0 ? rt.hp_max : combatant && combatant.hpMax > 0 ? combatant.hpMax : 0;
+        const displayCard = (() => {
+          const merged = { ...(charWithRuntimeMods(viewCard) ?? viewCard) };
+          const override = (
+            key: 'hp' | 'mp' | 'san' | 'luck',
+            cur: number | null | undefined,
+            max: number | null | undefined,
+            fallbackMax: number,
+          ) => {
+            if (typeof cur !== 'number') return;
+            merged[key] = {
+              current: cur,
+              max: max && max > 0 ? max : (merged[key]?.max || fallbackMax),
+            };
+          };
+          if (hpCur !== undefined) override('hp', hpCur, hpMaxRuntime, 0);
+          override('mp', rt?.mp, rt?.mp_max, 0);
+          override('san', rt?.san, rt?.san_max, 99);
+          override('luck', rt?.luck, rt?.luck_max, 99);
+          return merged;
+        })();
+
         // 查找角色卡所属的成员（PL 或 KP 的 KPC）
         const ownerMember = currentRoom.members.find(
           m => m.character_id === viewCard.id && (m.role === 'pl' || (m.role === 'kp' && m.user_id === currentRoom.creator_id))
@@ -2700,7 +4464,7 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
 
         return (
           <CharacterCardModal
-            character={viewCard}
+            character={displayCard}
             onClose={() => setViewCard(null)}
             visibleSections={visibleSections}
             kpReveal={kpReveal}
@@ -2708,6 +4472,17 @@ export default function RoomView({ userId, displayName, avatarUrl, onBackToLobby
           />
         );
       })()}
+
+      {/* KP 临时发放武器弹窗（数值变化 · 武器模式打开） */}
+      {grantWeaponOpen && vcTarget && (
+        <GrantWeaponModal
+          targetName={vcTarget.name}
+          character={vcTarget.character}
+          busy={weaponBusy}
+          onClose={() => setGrantWeaponOpen(false)}
+          onSubmit={handleGrantWeapon}
+        />
+      )}
 
       {/* KP 修改房间名弹窗 */}
       {renameModalOpen && (

@@ -79,8 +79,8 @@ export default function CharacterCardModal({
     character.attributes?.['体型'] || 0
   );
   const skillEntries = Object.entries(character.skills || {});
-  // 怪物不使用武器/法术
-  const weapons = character.type !== 'mob' ? (character.weapons || []) : [];
+  // 怪物没有武器/法术，但可以在 weapons 里登记攻击技能
+  const weapons = character.weapons || [];
   const spells = character.type !== 'mob' ? (character.spells || []) : [];
   const backgrounds = character.type === 'pc' ? character.backgrounds : undefined;
   const possessions = character.type === 'pc' ? (character.possessions || []) : [];
@@ -101,10 +101,15 @@ export default function CharacterCardModal({
     const parts = w.damage.map(d => d.bonus ? `${d.count}D${d.sides}+${d.bonus}` : `${d.count}D${d.sides}`);
     if (dbType === 'full') parts.push('DB');
     else if (dbType === 'half') parts.push('0.5DB');
+    if (parts.length === 0) parts.push('—');
     const se = w.statusEffect ?? 'none';
-    if (se === 'burn') parts.push('🔥');
-    else if (se === 'stun') parts.push('💫');
-    else if (se === 'burn_stun') parts.push('🔥💫');
+    if (se === 'burn' || se === 'burn_stun') {
+      const dot = (w.dotDamage || [])
+        .map(d => (d.bonus ? `${d.count}D${d.sides}+${d.bonus}` : `${d.count}D${d.sides}`))
+        .join('+') || '—';
+      parts.push(`🩸${dot}×${w.dotRounds ?? 0}回合`);
+    }
+    if (se === 'stun' || se === 'burn_stun') parts.push(`💫${w.stunRounds ?? 0}回合`);
     return parts.join('+');
   };
 
@@ -155,6 +160,33 @@ export default function CharacterCardModal({
               </div>
             )}
           </div>
+
+          {/* HP/MP/SAN/LUCK 状态条：置于角色设定信息之上，方便跑团途中查看 */}
+          {canSee('core') && (
+            <div className={`${colors.bg} px-6 pt-6 space-y-3`}>
+              <div className="flex items-center">
+                <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">状态</h4>
+                <RevealControl section="core" />
+                <HiddenForOthersMarker section="core" />
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {statusBars.map(s => {
+                  const pct = s.max > 0 ? Math.max(0, Math.min(100, (s.cur / s.max) * 100)) : 0;
+                  return (
+                    <div key={s.label} className="bg-slate-900/70 border border-slate-700 rounded-xl p-3 text-center">
+                      <div className="text-xs font-bold text-slate-500">{s.label}</div>
+                      <div className={`text-lg font-bold ${s.text}`}>
+                        {s.cur}<span className="text-xs text-slate-500"> / {s.max}</span>
+                      </div>
+                      <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden mt-2">
+                        <div className={`h-full ${s.bar}`} style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 调查员背景 + 随身物品：仅 PC，按各自分区可见性显示列 */}
           {(showBgCol || showPosCol) && (
@@ -211,36 +243,15 @@ export default function CharacterCardModal({
             </div>
           )}
 
-          {/* 核心数值分区：状态条 + 8 属性 */}
+          {/* 核心数值分区：8 属性 + 伤害加值/体格（HP/MP/SAN/LUCK 已上移到角色设定之上） */}
           {canSee('core') && (
             <div className="p-6 space-y-6">
-              <div className="flex items-center">
-                <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">状态</h4>
-                <RevealControl section="core" />
-                <HiddenForOthersMarker section="core" />
-              </div>
-
-              {/* HP/MP/SAN/LUCK 状态条 */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                {statusBars.map(s => {
-                  const pct = s.max > 0 ? Math.max(0, Math.min(100, (s.cur / s.max) * 100)) : 0;
-                  return (
-                    <div key={s.label} className="bg-slate-900/70 border border-slate-700 rounded-xl p-3 text-center">
-                      <div className="text-xs font-bold text-slate-500">{s.label}</div>
-                      <div className={`text-lg font-bold ${s.text}`}>
-                        {s.cur}<span className="text-xs text-slate-500"> / {s.max}</span>
-                      </div>
-                      <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden mt-2">
-                        <div className={`h-full ${s.bar}`} style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
               {/* 8 项属性 + 伤害加值/体格 */}
               <div>
-                <h4 className="text-sm font-bold text-slate-400 mb-3 uppercase tracking-wider">核心数值</h4>
+                <div className="flex items-center mb-3">
+                  <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">核心数值</h4>
+                  <HiddenForOthersMarker section="core" />
+                </div>
                 <div className="grid grid-cols-4 sm:grid-cols-5 gap-3">
                   {coreAttrs.map(attr => (
                     <div key={attr} className="p-3 rounded-xl border text-center bg-slate-900/70 border-slate-700">
@@ -290,11 +301,13 @@ export default function CharacterCardModal({
             </div>
           )}
 
-          {/* 武器分区（怪物无武器） */}
-          {canSee('weapons') && character.type !== 'mob' && weapons.length > 0 && (
+          {/* 武器分区（怪物为「技能」） */}
+          {canSee('weapons') && weapons.length > 0 && (
             <div className="px-6 pb-6">
               <div className="flex items-center mb-3">
-                <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">武器</h4>
+                <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">
+                  {character.type === 'mob' ? '技能' : '武器'}
+                </h4>
                 <RevealControl section="weapons" />
                 <HiddenForOthersMarker section="weapons" />
               </div>
@@ -302,8 +315,12 @@ export default function CharacterCardModal({
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="bg-slate-900/70 text-slate-500 text-xs">
-                      <th className="px-3 py-2 text-left font-bold">武器名称</th>
-                      <th className="px-3 py-2 text-left font-bold">使用技能</th>
+                      <th className="px-3 py-2 text-left font-bold">
+                        {character.type === 'mob' ? '技能' : '武器名称'}
+                      </th>
+                      {character.type !== 'mob' && (
+                        <th className="px-3 py-2 text-left font-bold">使用技能</th>
+                      )}
                       <th className="px-3 py-2 text-left font-bold">伤害</th>
                       <th className="px-3 py-2 text-center font-bold">次数</th>
                       <th className="px-3 py-2 text-center font-bold">故障值</th>
@@ -312,8 +329,17 @@ export default function CharacterCardModal({
                   <tbody>
                     {weapons.map((w, i) => (
                       <tr key={i} className="border-t border-slate-800">
-                        <td className="px-3 py-2 font-medium text-slate-200">{w.name}</td>
-                        <td className="px-3 py-2 text-slate-400">{w.skill}</td>
+                        <td className="px-3 py-2 font-medium text-slate-200">
+                          {w.name}
+                          {w.temp && (
+                            <span className="ml-1.5 text-[9px] px-1 py-0.5 rounded bg-cyan-900/70 text-cyan-300 border border-cyan-800 align-middle">
+                              临时
+                            </span>
+                          )}
+                        </td>
+                        {character.type !== 'mob' && (
+                          <td className="px-3 py-2 text-slate-400">{w.skill}</td>
+                        )}
                         <td className="px-3 py-2 text-cyan-400 font-bold">
                           {formatDamage(w)}{w.multi ? ' ×多' : ''}
                         </td>

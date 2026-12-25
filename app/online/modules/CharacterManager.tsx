@@ -25,6 +25,7 @@ const DEFAULT_FIGHT_WEAPON: Weapon = {
   attacks: 1,
   multi: false,
   malfunction: null,
+  dodgeable: true, // 肉搏固定可被闪避
 };
 
 // DB / 状态效果下拉选项
@@ -35,30 +36,38 @@ const DB_OPTIONS = [
 ];
 const STATUS_OPTIONS = [
   { value: 'none', label: '无' },
-  { value: 'burn', label: '燃烧' },
+  { value: 'burn', label: '持续伤害' },
   { value: 'stun', label: '眩晕' },
-  { value: 'burn_stun', label: '燃烧+眩晕' },
+  { value: 'burn_stun', label: '持续伤害+眩晕' },
 ] as const;
 
 // 武器伤害骰子的可选面数
 const DICE_SIDES_OPTIONS = [3, 4, 6, 8, 10, 12, 20, 100];
 
+// 状态效果是否包含持续伤害 / 眩晕
+const hasDot = (se?: string | null) => se === 'burn' || se === 'burn_stun';
+const hasStun = (se?: string | null) => se === 'stun' || se === 'burn_stun';
+
 // 随身物品行数上限
 const POSSESSIONS_LIMIT = 20;
 
-// 格式化武器伤害为展示字符串
+// 格式化武器伤害为展示字符串（伤害可以为空 = 只造成状态）
 const formatWeaponDamage = (w: Weapon): string => {
   // 向后兼容：旧数据未填 dbType 时 melee→full, ranged→none
   const dbType = w.dbType ?? (w.type === 'melee' ? 'full' : 'none');
   const parts = w.damage.map(d => d.bonus ? `${d.count}D${d.sides}+${d.bonus}` : `${d.count}D${d.sides}`);
   if (dbType === 'full') parts.push('DB');
   else if (dbType === 'half') parts.push('0.5DB');
-  let text = parts.join('+');
-  // 状态效果后缀
+  let text = parts.join('+') || '—';
+  // 状态效果后缀（含持续伤害数值与回合数、眩晕回合数）
   const se = w.statusEffect ?? 'none';
-  if (se === 'burn') text += ' 🔥';
-  else if (se === 'stun') text += ' 💫';
-  else if (se === 'burn_stun') text += ' 🔥💫';
+  if (hasDot(se)) {
+    const dot = (w.dotDamage || [])
+      .map(d => (d.bonus ? `${d.count}D${d.sides}+${d.bonus}` : `${d.count}D${d.sides}`))
+      .join('+');
+    text += ` 🩸${dot || '—'}/${w.dotRounds ?? 0}回合`;
+  }
+  if (hasStun(se)) text += ` 💫${w.stunRounds ?? 0}回合`;
   return text;
 };
 
@@ -582,8 +591,27 @@ function CharacterDetailView({
   const addWeapon = () => {
     setEditWeapons(prev => prev.length < 6 ? [...prev, {
       name: '', skill: '', type: 'melee', damage: [{ count: 1, sides: 6 }],
-      attacks: 1, multi: false, malfunction: null,
+      attacks: 1, multi: false, malfunction: null, dodgeable: true,
     }] : prev);
+  };
+  // 持续伤害骰子（格式与 damage 一致）
+  const updateDotDice = (wIndex: number, dIndex: number, patch: Partial<WeaponDicePart>) => {
+    setEditWeapons(prev => prev.map((w, i) => {
+      if (i !== wIndex) return w;
+      return { ...w, dotDamage: (w.dotDamage || []).map((d, j) => (j === dIndex ? { ...d, ...patch } : d)) };
+    }));
+  };
+  const addDotDice = (wIndex: number) => {
+    setEditWeapons(prev => prev.map((w, i) => {
+      if (i !== wIndex) return w;
+      const dot = w.dotDamage || [];
+      return dot.length < 3 ? { ...w, dotDamage: [...dot, { count: 1, sides: 4 }] } : w;
+    }));
+  };
+  const removeDotDice = (wIndex: number, dIndex: number) => {
+    setEditWeapons(prev => prev.map((w, i) => (
+      i === wIndex ? { ...w, dotDamage: (w.dotDamage || []).filter((_, j) => j !== dIndex) } : w
+    )));
   };
   const removeWeapon = (index: number) => {
     setEditWeapons(prev => prev.filter((_, i) => i !== index));
@@ -654,23 +682,68 @@ function CharacterDetailView({
     }).then((result) => {
       if (!result.isConfirmed) return;
 
-      // 武器校验：名称非空、伤害至少一段、使用技能必须在技能列表中（默认武器"肉搏"除外）
+      // 武器 / 怪物技能校验：名称非空；必须造成伤害或附加状态（两者不可皆无）；
+      // 非怪物武器的使用技能必须在技能列表中（默认武器"肉搏"除外）
       const skillKeys = Object.keys(editTempSkills).filter(k => !allAttrs.includes(k));
-      for (let i = 1; i < editWeapons.length; i++) {
+      const isMobEdit = character.type === 'mob';
+      for (let i = isMobEdit ? 0 : 1; i < editWeapons.length; i++) {
         const w = editWeapons[i];
         if (!w.name.trim()) {
-          Swal.fire({ icon: 'error', title: '武器名称不能为空', text: `第 ${i + 1} 行武器缺少名称。` });
+          Swal.fire({
+            icon: 'error',
+            title: isMobEdit ? '技能名称不能为空' : '武器名称不能为空',
+            text: `第 ${i + 1} 行${isMobEdit ? '技能' : '武器'}缺少名称。`,
+          });
           return;
         }
-        if (!w.damage || w.damage.length === 0) {
-          Swal.fire({ icon: 'error', title: '武器伤害不能为空', text: `武器「${w.name}」至少需要一段伤害骰子。` });
+        if ((!w.damage || w.damage.length === 0) && (w.statusEffect ?? 'none') === 'none') {
+          Swal.fire({
+            icon: 'error',
+            title: '伤害与状态不能同时为空',
+            text: `${isMobEdit ? '技能' : '武器'}「${w.name}」必须至少造成伤害或附加状态效果。`,
+          });
           return;
         }
-        if (!skillKeys.includes(w.skill.trim())) {
+        // 含持续伤害：必须填写每回合伤害与回合数；含眩晕：必须填写回合数
+        if (hasDot(w.statusEffect)) {
+          if (!w.dotDamage || w.dotDamage.length === 0) {
+            Swal.fire({
+              icon: 'error',
+              title: '持续伤害数值不能为空',
+              text: `${isMobEdit ? '技能' : '武器'}「${w.name}」的状态含持续伤害，请填写每回合的伤害骰。`,
+            });
+            return;
+          }
+          if (!(w.dotRounds && w.dotRounds > 0)) {
+            Swal.fire({
+              icon: 'error',
+              title: '持续伤害回合数不能为空',
+              text: `${isMobEdit ? '技能' : '武器'}「${w.name}」的状态含持续伤害，请填写持续回合数。`,
+            });
+            return;
+          }
+        }
+        if (hasStun(w.statusEffect) && !(w.stunRounds && w.stunRounds > 0)) {
+          Swal.fire({
+            icon: 'error',
+            title: '眩晕回合数不能为空',
+            text: `${isMobEdit ? '技能' : '武器'}「${w.name}」的状态含眩晕，请填写眩晕持续回合数。`,
+          });
+          return;
+        }
+        if (!isMobEdit && !skillKeys.includes(w.skill.trim())) {
           Swal.fire({
             icon: 'error',
             title: '使用技能不存在',
             text: `武器「${w.name}」的使用技能「${w.skill || '空'}」不在技能列表中，请修改。`,
+          });
+          return;
+        }
+        if (isMobEdit && !skillKeys.includes(w.name.trim())) {
+          Swal.fire({
+            icon: 'error',
+            title: '攻击技能未选择',
+            text: `第 ${i + 1} 行攻击技能必须从上方「技能」列表中选择。`,
           });
           return;
         }
@@ -696,10 +769,13 @@ function CharacterDetailView({
         ? clamp(editTempSkills["魔法（MP）"] || 0)
         : Math.floor(pow / 5);
 
-      // 第一行强制为默认武器"肉搏"（不可删除、不可修改）
-      const finalWeapons: Weapon[] = editWeapons.length
-        ? editWeapons.map((w, i) => (i === 0 ? { ...DEFAULT_FIGHT_WEAPON } : w))
-        : [DEFAULT_FIGHT_WEAPON];
+      // 怪物：攻击技能的名称即技能列表中的技能，命中值取该技能数值
+      // 非怪物：第一行强制为默认武器"肉搏"（不可删除、不可修改）
+      const finalWeapons: Weapon[] = isMob
+        ? editWeapons.map(w => ({ ...w, name: w.name.trim(), skill: w.name.trim() }))
+        : (editWeapons.length
+            ? editWeapons.map((w, i) => (i === 0 ? { ...DEFAULT_FIGHT_WEAPON } : w))
+            : [DEFAULT_FIGHT_WEAPON]);
 
       const updated: CharacterState = {
         ...character,
@@ -725,10 +801,10 @@ function CharacterDetailView({
           "体型": siz,
           "智力": clamp(editTempSkills["智力"] || 0),
         },
-        // 怪物不使用武器/法术，PC 专属人物设定；非对应类型保存时清除
-        ...(character.type !== 'mob'
-          ? { weapons: finalWeapons, spells: editSpells.map(s => ({ ...s, name: s.name.trim() })).filter(s => s.name !== '') }
-          : { weapons: undefined, spells: undefined }),
+        // 怪物登记攻击技能（无肉搏/法术）；PC/NPC 保存武器与法术；人物设定仅 PC
+        ...(isMob
+          ? { weapons: finalWeapons, spells: undefined }
+          : { weapons: finalWeapons, spells: editSpells.map(s => ({ ...s, name: s.name.trim() })).filter(s => s.name !== '') }),
         ...(character.type === 'pc'
           ? { backgrounds: editBackgrounds, possessions: editPossessions.map(p => p.trim()).filter(p => p !== '') }
           : { backgrounds: undefined, possessions: undefined }),
@@ -751,7 +827,11 @@ function CharacterDetailView({
       ...character.skills,
       '幸运': character.luck?.current ?? character.attributes['幸运'] ?? 0,
     });
-    setEditWeapons(character.weapons?.length ? character.weapons : [DEFAULT_FIGHT_WEAPON]);
+    setEditWeapons(
+      character.type === 'mob'
+        ? [...(character.weapons || [])]
+        : (character.weapons?.length ? character.weapons : [DEFAULT_FIGHT_WEAPON])
+    );
     setEditBackgrounds({ ...(character.backgrounds || {}) });
     setEditPossessions([...(character.possessions || [])]);
     setEditSpells([...(character.spells || [])]);
@@ -1097,29 +1177,38 @@ function CharacterDetailView({
           </>
         )}
 
-        {/* 武器列表（最多 6 把，默认"肉搏"不可删除/修改；怪物不使用武器） */}
-        {character.type !== 'mob' && (() => {
+        {/* 武器 / 怪物技能列表（最多 6 条；怪物没有默认"肉搏"，命中统一用「技能」） */}
+        {(() => {
+          const isMobCard = character.type === 'mob';
           const weapons: Weapon[] = isEditing
             ? editWeapons
-            : (character.weapons?.length ? character.weapons : [DEFAULT_FIGHT_WEAPON]);
+            : (character.weapons?.length ? character.weapons : (isMobCard ? [] : [DEFAULT_FIGHT_WEAPON]));
           const skillKeys = Object.keys(editTempSkills).filter(k => !allAttrs.includes(k));
-          const tableHeaders = ['武器名称', '使用技能', '类型', '伤害', '次数', '状态', '对多', '故障值'];
+          const tableHeaders = isMobCard
+            ? ['技能', '类型', '可否被闪避', '伤害', '次数', '状态', '对多', '故障值']
+            : ['武器名称', '使用技能', '类型', '可否被闪避', '伤害', '次数', '状态', '对多', '故障值'];
 
           return (
             <>
               <div className="flex items-center justify-between mb-3">
                 <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider">
-                  武器 <span className="text-slate-600 normal-case font-normal">({weapons.length}/6)</span>
+                  {isMobCard ? '攻击技能' : '武器'}{' '}
+                  <span className="text-slate-600 normal-case font-normal">({weapons.length}/6)</span>
                 </h4>
                 {isEditing && weapons.length < 6 && (
                   <button
                     onClick={addWeapon}
                     className="bg-cyan-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-cyan-500 transition-colors"
                   >
-                    + 添加武器
+                    {isMobCard ? '+ 添加攻击技能' : '+ 添加武器'}
                   </button>
                 )}
               </div>
+              {isMobCard && (
+                <p className="text-[11px] text-amber-400/80 mb-2">
+                  攻击技能的名称从上方「技能」列表中选择，命中值即该技能的数值；每条攻击技能必须造成伤害或附加状态。
+                </p>
+              )}
 
               <div className="overflow-x-auto rounded-xl border border-slate-700">
                 <table className="w-full text-xs">
@@ -1133,19 +1222,31 @@ function CharacterDetailView({
                   </thead>
                   <tbody>
                     {weapons.map((w, wi) => {
-                      const isDefault = wi === 0 && !isEditing ? w.name === '肉搏' : wi === 0;
+                      const isDefault = !isMobCard && (wi === 0 && !isEditing ? w.name === '肉搏' : wi === 0);
                       return (
                         <tr key={wi} className={`border-t border-slate-800 ${isDefault ? 'bg-slate-900/40' : ''}`}>
-                          {/* 武器名称 */}
+                          {/* 武器名称 / 怪物攻击技能（从技能列表中选择） */}
                           <td className="px-2 py-2 min-w-[90px]">
                             {isEditing && !isDefault ? (
-                              <input
-                                type="text"
-                                value={w.name}
-                                placeholder="武器名称"
-                                onChange={e => updateWeapon(wi, { name: e.target.value })}
-                                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100 placeholder-slate-600"
-                              />
+                              isMobCard ? (
+                                <select
+                                  value={w.name}
+                                  onChange={e => updateWeapon(wi, { name: e.target.value, skill: e.target.value })}
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100"
+                                >
+                                  <option value="">选择技能</option>
+                                  {!skillKeys.includes(w.name) && w.name && <option value={w.name}>{w.name}</option>}
+                                  {skillKeys.map(s => <option key={s} value={s}>{s}（{editTempSkills[s] ?? 0}）</option>)}
+                                </select>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={w.name}
+                                  placeholder="武器名称"
+                                  onChange={e => updateWeapon(wi, { name: e.target.value })}
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100 placeholder-slate-600"
+                                />
+                              )
                             ) : (
                               <span className="font-bold text-slate-200 flex items-center gap-1">
                                 {w.name}
@@ -1154,7 +1255,8 @@ function CharacterDetailView({
                             )}
                           </td>
 
-                          {/* 使用技能 */}
+                          {/* 使用技能（怪物已在左侧技能列体现，不再重复） */}
+                          {!isMobCard && (
                           <td className="px-2 py-2 min-w-[120px]">
                             {isEditing && !isDefault ? (
                               <SkillAutocomplete
@@ -1166,8 +1268,7 @@ function CharacterDetailView({
                               <span className="text-slate-300">{w.skill}</span>
                             )}
                           </td>
-
-                          {/* 类型 */}
+                          )}
                           <td className="px-2 py-2">
                             {isEditing && !isDefault ? (
                               <select
@@ -1181,6 +1282,29 @@ function CharacterDetailView({
                             ) : (
                               <span className={w.type === 'melee' ? 'text-amber-400' : 'text-sky-400'}>
                                 {w.type === 'melee' ? '近战' : '远程'}
+                              </span>
+                            )}
+                          </td>
+
+                          {/* 可否被闪避（默认武器「肉搏」固定为可闪避且不可修改） */}
+                          <td className="px-2 py-2">
+                            {isEditing && !isDefault ? (
+                              <select
+                                value={w.dodgeable === false ? '0' : '1'}
+                                onChange={e => updateWeapon(wi, { dodgeable: e.target.value === '1' })}
+                                className="bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100"
+                                title="不可闪避的武器（如枪械）攻击时，受击方只能反击或跳过"
+                              >
+                                <option value="1">可闪避</option>
+                                <option value="0">不可闪避</option>
+                              </select>
+                            ) : (
+                              <span
+                                className={w.dodgeable === false ? 'text-rose-400' : 'text-slate-300'}
+                                title={isDefault ? '默认武器「肉搏」固定可闪避' : undefined}
+                              >
+                                {w.dodgeable === false ? '不可闪避' : '可闪避'}
+                                {isDefault && <span className="ml-0.5 text-[9px] text-slate-500">🔒</span>}
                               </span>
                             )}
                           </td>
@@ -1220,11 +1344,11 @@ function CharacterDetailView({
                                         }}
                                         className="w-10 bg-slate-900 border border-slate-700 rounded-lg px-1 py-1 text-xs text-center outline-none focus:border-cyan-500 text-amber-400 placeholder-slate-700"
                                       />
-                                      {w.damage.length > 1 && (
+                                      {w.damage.length > 0 && (
                                         <button
                                           onClick={() => removeWeaponDice(wi, di)}
                                           className="text-slate-600 hover:text-red-400 ml-0.5"
-                                          title="删除该段骰子"
+                                          title="删除该段骰子（删空后仅造成状态效果）"
                                         >
                                           ✕
                                         </button>
@@ -1274,20 +1398,137 @@ function CharacterDetailView({
                           {/* 状态效果 */}
                           <td className="px-2 py-2">
                             {isEditing && !isDefault ? (
-                              <select
-                                value={w.statusEffect ?? 'none'}
-                                onChange={e => updateWeapon(wi, { statusEffect: e.target.value as Weapon['statusEffect'] })}
-                                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-1 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100"
-                              >
-                                {STATUS_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                              </select>
+                              <>
+                                <select
+                                  value={w.statusEffect ?? 'none'}
+                                  onChange={e => {
+                                    const se = e.target.value as Weapon['statusEffect'];
+                                    const patch: Partial<Weapon> = { statusEffect: se };
+                                    // 含持续伤害：默认 1D4 + 1 回合；含眩晕：回合数默认与持续伤害相同
+                                    if (hasDot(se)) {
+                                      if (!(w.dotDamage && w.dotDamage.length)) patch.dotDamage = [{ count: 1, sides: 4 }];
+                                      if (!(w.dotRounds && w.dotRounds > 0)) patch.dotRounds = 1;
+                                    }
+                                    if (hasStun(se) && !(w.stunRounds && w.stunRounds > 0)) {
+                                      patch.stunRounds = patch.dotRounds ?? w.dotRounds ?? 1;
+                                    }
+                                    updateWeapon(wi, patch);
+                                  }}
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-1 py-1.5 text-xs outline-none focus:border-cyan-500 text-slate-100"
+                                >
+                                  {STATUS_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                                </select>
+
+                                {/* 持续伤害：每回合伤害骰（格式同伤害栏）+ 回合数 */}
+                                {hasDot(w.statusEffect) && (
+                                  <div className="mt-1 flex flex-col gap-1 rounded-lg border border-slate-700/70 p-1">
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      {(w.dotDamage || []).map((d, di) => (
+                                        <span key={di} className="flex items-center gap-0.5">
+                                          {di > 0 && <span className="text-slate-500">+</span>}
+                                          <input
+                                            type="number"
+                                            min={1}
+                                            value={d.count}
+                                            onChange={e => updateDotDice(wi, di, { count: Math.max(1, parseInt(e.target.value) || 1) })}
+                                            className="w-9 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[11px] text-center outline-none focus:border-cyan-500 text-slate-100"
+                                          />
+                                          <span className="text-slate-500 text-[10px]">D</span>
+                                          <select
+                                            value={d.sides}
+                                            onChange={e => updateDotDice(wi, di, { sides: parseInt(e.target.value) })}
+                                            className="bg-slate-900 border border-slate-700 rounded px-0.5 py-0.5 text-[11px] outline-none focus:border-cyan-500 text-slate-100"
+                                          >
+                                            {DICE_SIDES_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+                                          </select>
+                                          <input
+                                            type="number"
+                                            value={d.bonus ?? ''}
+                                            placeholder="+0"
+                                            onChange={e => {
+                                              if (e.target.value === '') { updateDotDice(wi, di, { bonus: undefined }); return; }
+                                              updateDotDice(wi, di, { bonus: parseInt(e.target.value) || 0 });
+                                            }}
+                                            className="w-9 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[11px] text-center outline-none focus:border-cyan-500 text-amber-400 placeholder-slate-700"
+                                          />
+                                          {(w.dotDamage || []).length > 0 && (
+                                            <button
+                                              onClick={() => removeDotDice(wi, di)}
+                                              className="text-slate-600 hover:text-red-400"
+                                              title="删除该段持续伤害骰"
+                                            >
+                                              ✕
+                                            </button>
+                                          )}
+                                        </span>
+                                      ))}
+                                      {(w.dotDamage || []).length < 3 && (
+                                        <button
+                                          onClick={() => addDotDice(wi)}
+                                          className="text-cyan-500 hover:text-cyan-300 text-[10px] border border-slate-700 rounded px-1"
+                                          title="追加一段持续伤害骰"
+                                        >
+                                          +骰
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <select
+                                        value={w.dotDbType ?? 'none'}
+                                        onChange={e => updateWeapon(wi, { dotDbType: e.target.value as Weapon['dotDbType'] })}
+                                        className="bg-slate-900 border border-slate-700 rounded px-0.5 py-0.5 text-[10px] outline-none focus:border-cyan-500 text-slate-100"
+                                        title="持续伤害的 DB 类型"
+                                      >
+                                        {DB_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                                      </select>
+                                      <span className="text-[10px] text-slate-500">回合</span>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={99}
+                                        value={w.dotRounds ?? ''}
+                                        onChange={e => {
+                                          const n = Math.min(99, Math.max(1, parseInt(e.target.value) || 1));
+                                          const keepSame = !w.stunRounds || w.stunRounds === w.dotRounds;
+                                          updateWeapon(wi, {
+                                            dotRounds: n,
+                                            ...(hasStun(w.statusEffect) && keepSame ? { stunRounds: n } : {}),
+                                          });
+                                        }}
+                                        className="w-10 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[11px] text-center outline-none focus:border-cyan-500 text-slate-100"
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* 眩晕：回合数 */}
+                                {hasStun(w.statusEffect) && (
+                                  <div className="mt-1 flex items-center gap-1 rounded-lg border border-slate-700/70 p-1">
+                                    <span className="text-[10px] text-slate-400">💫 眩晕</span>
+                                    <span className="text-[10px] text-slate-500">回合</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={99}
+                                      value={w.stunRounds ?? ''}
+                                      onChange={e => updateWeapon(wi, {
+                                        stunRounds: Math.min(99, Math.max(1, parseInt(e.target.value) || 1)),
+                                      })}
+                                      className="w-10 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[11px] text-center outline-none focus:border-cyan-500 text-slate-100"
+                                    />
+                                  </div>
+                                )}
+                              </>
                             ) : (
                               (() => {
                                 const se = w.statusEffect ?? 'none';
-                                if (se === 'burn') return <span className="text-orange-400">🔥</span>;
-                                if (se === 'stun') return <span className="text-cyan-400">💫</span>;
-                                if (se === 'burn_stun') return <span>🔥💫</span>;
-                                return <span className="text-slate-600">无</span>;
+                                if (se === 'none') return <span className="text-slate-600">无</span>;
+                                return (
+                                  <span className="text-[11px] text-slate-300">
+                                    {hasDot(se) && `🩸${w.dotRounds ?? 0}回合`}
+                                    {hasStun(se) && ` 💫${w.stunRounds ?? 0}回合`}
+                                  </span>
+                                );
                               })()
                             )}
                           </td>
@@ -1338,7 +1579,7 @@ function CharacterDetailView({
                                 <button
                                   onClick={() => removeWeapon(wi)}
                                   className="text-slate-500 hover:text-red-400"
-                                  title="删除武器"
+                                  title={isMobCard ? '删除技能' : '删除武器'}
                                 >
                                   ✕
                                 </button>
@@ -1353,7 +1594,9 @@ function CharacterDetailView({
               </div>
               {isEditing && (
                 <p className="text-[10px] text-slate-600 mt-1.5">
-                  伤害最多 3 段 XDX，每段可 +固定数值，骰子下方选择 DB（无 / 0.5DB / 1DB，独立于近战/远程）；状态效果可选燃烧 / 眩晕 / 两者同时；默认"肉搏"武器不可修改或删除。
+                  {isMobCard
+                    ? '攻击技能的名称从上方「技能」列表中选择；伤害可留空（只造成状态），但伤害与状态不可同时为空。'
+                    : '伤害最多 3 段 XDX，每段可 +固定数值，骰子下方选择 DB（无 / 0.5DB / 1DB，独立于近战/远程）；伤害可留空但此时必须选择状态效果；「可否被闪避」默认可闪避，枪械等可设为不可闪避；默认"肉搏"武器固定可闪避且不可修改或删除。'}
                 </p>
               )}
             </>

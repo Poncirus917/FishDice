@@ -1,6 +1,6 @@
 import { supabase } from '../../lib/supabase';
-import type { Room, RoomWithMembers, RoomListItem, CreateRoomInput, DiceLog, DiceLogInsert, RoomNpcEntry, PrivateGroupWithMembers, CreatePrivateGroupInput, RoomBackground } from './roomTypes';
-import type { CharacterState } from '../../(single)/page';
+import type { Room, RoomWithMembers, RoomListItem, CreateRoomInput, DiceLog, DiceLogInsert, RoomNpcEntry, PrivateGroupWithMembers, CreatePrivateGroupInput, RoomBackground, CombatSession, Combatant, RoomCharacterState } from './roomTypes';
+import type { CharacterState, Weapon } from '../../(single)/page';
 import { DEFAULT_RULES, rulesToInsert, revealedFromMember } from './roomRules';
 import type { CardSection } from './roomRules';
 
@@ -481,6 +481,27 @@ export const insertDiceLog = async (input: DiceLogInsert): Promise<DiceLog> => {
   return data as DiceLog;
 };
 
+// 写入暗骰 hidden 真实行（双行方案的第一行）。
+// hidden 行的 SELECT 策略只放行 KP，PL 写入后无法用 .select() 回读（会返回 0 行导致
+// insertDiceLog 的 .single() 报错），因此由调用方在本地生成 id 直接落库，不做回读。
+export const insertHiddenDiceLog = async (id: string, input: DiceLogInsert): Promise<void> => {
+  const { error } = await supabase.from('dice_logs').insert({
+    id,
+    room_id: input.room_id,
+    user_id: input.user_id,
+    character_id: input.character_id ?? null,
+    char_name: input.char_name ?? null,
+    msg_type: input.msg_type,
+    label: input.label,
+    roll: input.roll ?? null,
+    target: input.target ?? null,
+    level: input.level ?? null,
+    payload: input.payload ?? null,
+  });
+
+  if (error) throw new Error(error.message);
+};
+
 // 读取房间最近的掷骰 / 消息日志（按时间正序，便于像聊天记录一样从旧到新展示）
 // hidden 暗骰 / 他人 note 笔记行由 RLS 自动过滤，客户端无需特殊处理
 export const getDiceLogs = async (roomId: string, limit: number = 200): Promise<DiceLog[]> => {
@@ -507,6 +528,23 @@ export const deleteDiceLog = async (logId: string): Promise<void> => {
   if (!data || data.length === 0) {
     throw new Error('删除失败，可能没有操作权限');
   }
+};
+
+// 更新一条日志的 payload（KP 批准战斗掷骰申请 / 玩家标记已应答时使用）
+export const updateDiceLogPayload = async (
+  logId: string,
+  payload: Record<string, any>
+): Promise<DiceLog> => {
+  const { data, error } = await supabase
+    .from('dice_logs')
+    .update({ payload })
+    .eq('id', logId)
+    .select()
+    .single();
+
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error('更新失败，可能没有操作权限');
+  return data as DiceLog;
 };
 
 // ---------- 房间 NPC / 怪物实例 ----------
@@ -807,4 +845,336 @@ export const setRoomBackground = async (
 
   if (error) throw new Error(error.message);
   if (!data || data.length === 0) throw new Error('背景切换失败，可能没有操作权限');
+};
+
+// ============================================
+// 战斗轮（combat_sessions）
+// ============================================
+
+// 拉取房间内当前用户可见的战斗会话（RLS 按公屏 / 密聊群作用域过滤）
+export const getCombatSessions = async (roomId: string): Promise<CombatSession[]> => {
+  const { data, error } = await supabase
+    .from('combat_sessions')
+    .select('*')
+    .eq('room_id', roomId)
+    .order('created_at', { ascending: false })
+    .limit(20);
+
+  if (error) throw new Error(error.message);
+  return (data || []) as CombatSession[];
+};
+
+// KP 开启战斗轮：同一频道若已有进行中的战斗则先结束，再插入新会话
+export const startCombat = async (input: {
+  roomId: string;
+  createdBy: string;
+  scopeGroupId: string | null;
+  turnOrder: Combatant[];
+}): Promise<CombatSession> => {
+  if (input.turnOrder.length === 0) throw new Error('请至少选择一名参战角色');
+
+  // 结束同频道旧战斗（部分唯一索引保证只能有一场进行中）
+  let query = supabase
+    .from('combat_sessions')
+    .update({ status: 'ended', pending: null, updated_at: new Date().toISOString() })
+    .eq('room_id', input.roomId)
+    .eq('status', 'active');
+  query = input.scopeGroupId
+    ? query.eq('scope_group_id', input.scopeGroupId)
+    : query.is('scope_group_id', null);
+  await query;
+
+  const { data, error } = await supabase
+    .from('combat_sessions')
+    .insert({
+      room_id: input.roomId,
+      scope_group_id: input.scopeGroupId,
+      created_by: input.createdBy,
+      status: 'active',
+      round: 1,
+      phase: 'acting',
+      turn_order: input.turnOrder,
+      current_index: 0,
+      pending: null,
+    })
+    .select()
+    .single();
+
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error('开启战斗轮失败');
+  return data as CombatSession;
+};
+
+// KP 更新战斗状态（行动顺序 / 当前行动者 / 阶段 / 待结算信息）
+export const updateCombatSession = async (
+  sessionId: string,
+  patch: Partial<Pick<CombatSession, 'status' | 'phase' | 'round' | 'turn_order' | 'current_index' | 'pending'>>
+): Promise<CombatSession> => {
+  const { data, error } = await supabase
+    .from('combat_sessions')
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq('id', sessionId)
+    .select()
+    .single();
+
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error('战斗状态更新失败，可能没有操作权限');
+  return data as CombatSession;
+};
+
+// KP 结束战斗轮
+export const endCombatSession = async (sessionId: string): Promise<void> => {
+  const { data, error } = await supabase
+    .from('combat_sessions')
+    .update({ status: 'ended', pending: null, updated_at: new Date().toISOString() })
+    .eq('id', sessionId)
+    .select();
+
+  if (error) throw new Error(error.message);
+  if (!data || data.length === 0) throw new Error('结束战斗失败，可能没有操作权限');
+};
+
+// 攻击方客户端结算伤害：RPC 自动扣减受击方 HP 并判定濒死 / 死亡
+export const applyCombatDamage = async (
+  sessionId: string,
+  cid: string,
+  amount: number
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('apply_combat_damage', {
+    p_session_id: sessionId,
+    p_cid: cid,
+    p_amount: Math.max(0, Math.floor(amount)),
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// 治疗 / 回血（RPC：加 HP，并在脱离濒死/昏迷时清空重伤与待检定）
+export const applyCombatHeal = async (
+  sessionId: string,
+  cid: string,
+  amount: number
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('apply_combat_heal', {
+    p_session_id: sessionId,
+    p_cid: cid,
+    p_amount: Math.max(1, Math.floor(amount)),
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// 体质检定结算（濒死维持 / 昏迷判定）
+export const resolveCombatCon = async (
+  sessionId: string,
+  cid: string,
+  success: boolean
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('resolve_combat_con', {
+    p_session_id: sessionId,
+    p_cid: cid,
+    p_success: success,
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// KP 手动设定战斗状态（剧情调整）
+export const setCombatStatus = async (
+  sessionId: string,
+  cid: string,
+  status: string,
+  majorWound: boolean
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('set_combat_status', {
+    p_session_id: sessionId,
+    p_cid: cid,
+    p_status: status,
+    p_major: majorWound,
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// 附加状态效果（持续伤害 / 眩晕）
+export const addCombatEffects = async (
+  sessionId: string,
+  cid: string,
+  effects: { type: 'dot' | 'stun'; rounds: number; damage?: { count: number; sides: number; bonus?: number }[] }[]
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('add_combat_effects', {
+    p_session_id: sessionId,
+    p_cid: cid,
+    p_effects: effects,
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// 每轮开始：结算持续伤害并推进效果计时
+export const tickCombatEffects = async (
+  sessionId: string,
+  damages: { cid: string; amount: number }[]
+): Promise<Combatant[]> => {
+  const { data, error } = await supabase.rpc('tick_combat_effects', {
+    p_session_id: sessionId,
+    p_damages: damages,
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || []) as Combatant[];
+};
+
+// 理智检定扣 San：写入运行时状态（不影响角色卡设定），返回 { san, san_max }
+export const applyRoomSan = async (input: {
+  roomId: string;
+  cid: string;
+  characterId: string | null;
+  name: string | null;
+  hp: number;
+  hpMax: number;
+  sanBase: number;
+  sanMax: number;
+  delta: number;
+}): Promise<{ san: number; san_max: number }> => {
+  const { data, error } = await supabase.rpc('apply_room_san', {
+    p_room_id: input.roomId,
+    p_cid: input.cid,
+    p_character_id: input.characterId,
+    p_name: input.name,
+    p_hp: input.hp,
+    p_hp_max: input.hpMax,
+    p_san_base: input.sanBase,
+    p_san_max: input.sanMax,
+    p_delta: input.delta,
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || { san: input.sanBase, san_max: input.sanMax }) as { san: number; san_max: number };
+};
+
+// KP 手动调整某项运行时数值（HP / MP / SAN / LUCK）：行不存在时先用角色卡数值初始化，
+// HP 的减少沿用战斗伤害的伤情判定（怪物归零即死 / 单次≥满血即死 / 单次≥半血重伤 / 归零昏迷或濒死）
+export const applyRoomStat = async (input: {
+  roomId: string;
+  cid: string;
+  characterId: string | null;
+  name: string | null;
+  kind: 'pc' | 'kpc' | 'npc' | 'mob';
+  stat: 'hp' | 'mp' | 'san' | 'luck';
+  delta: number;
+  bases: Record<'hp' | 'hp_max' | 'mp' | 'mp_max' | 'san' | 'san_max' | 'luck' | 'luck_max', number>;
+}): Promise<{
+  value: number;
+  max: number;
+  status: RoomCharacterState['status'];
+  hp: number;
+  hp_max: number;
+  mp: number | null;
+  mp_max: number | null;
+  san: number | null;
+  san_max: number | null;
+  luck: number | null;
+  luck_max: number | null;
+}> => {
+  const { data, error } = await supabase.rpc('apply_room_stat', {
+    p_room_id: input.roomId,
+    p_cid: input.cid,
+    p_character_id: input.characterId,
+    p_name: input.name,
+    p_kind: input.kind,
+    p_stat: input.stat,
+    p_delta: Math.trunc(input.delta),
+    p_bases: input.bases,
+  });
+
+  if (error) throw new Error(error.message);
+  return data;
+};
+
+// KP 临时增减某项技能 / 属性的数值（累加到运行时 skill_mods，不动角色卡本身）
+export const applyRoomSkillMod = async (input: {
+  roomId: string;
+  cid: string;
+  characterId: string | null;
+  name: string | null;
+  skill: string;
+  base: number;
+  delta: number;
+}): Promise<{ skill_mods: Record<string, number> }> => {
+  const { data, error } = await supabase.rpc('apply_room_skill_mod', {
+    p_room_id: input.roomId,
+    p_cid: input.cid,
+    p_character_id: input.characterId,
+    p_name: input.name,
+    p_skill: input.skill,
+    p_base: Math.trunc(input.base),
+    p_delta: Math.trunc(input.delta),
+  });
+
+  if (error) throw new Error(error.message);
+  return (data || { skill_mods: {} }) as { skill_mods: Record<string, number> };
+};
+
+// KP 临时发放 / 收回武器（写入运行时 extra_weapons，不动角色卡本身）
+export const applyRoomWeapon = async (input: {
+  roomId: string;
+  cid: string;
+  characterId: string | null;
+  name: string | null;
+  action: 'add' | 'remove';
+  weapon: Record<string, any>;
+}): Promise<Weapon[]> => {
+  const { data, error } = await supabase.rpc('apply_room_weapon', {
+    p_room_id: input.roomId,
+    p_cid: input.cid,
+    p_character_id: input.characterId,
+    p_name: input.name,
+    p_action: input.action,
+    p_weapon: input.weapon,
+  });
+
+  if (error) throw new Error(error.message);
+  return ((data as any)?.extra_weapons || []) as Weapon[];
+};
+
+// KP 临时发放 / 收回随身物品（写入运行时 extra_possessions，不动角色卡本身；仅 PC / KPC）
+export const applyRoomItem = async (input: {
+  roomId: string;
+  cid: string;
+  characterId: string | null;
+  name: string | null;
+  action: 'add' | 'remove';
+  item: string;
+}): Promise<string[]> => {
+  const { data, error } = await supabase.rpc('apply_room_item', {
+    p_room_id: input.roomId,
+    p_cid: input.cid,
+    p_character_id: input.characterId,
+    p_name: input.name,
+    p_action: input.action,
+    p_item: input.item,
+  });
+
+  if (error) throw new Error(error.message);
+  return ((data as any)?.extra_possessions || []) as string[];
+};
+
+// 房间级角色运行时状态（战斗造成的 HP / 状态，长期保留）
+export const getRoomCharacterStates = async (roomId: string): Promise<RoomCharacterState[]> => {
+  const { data, error } = await supabase
+    .from('room_character_states')
+    .select('*')
+    .eq('room_id', roomId);
+
+  if (error) {
+    console.error('getRoomCharacterStates error:', error);
+    return [];
+  }
+  return (data || []) as RoomCharacterState[];
 };

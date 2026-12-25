@@ -25,12 +25,19 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <script
           dangerouslySetInnerHTML={{
             __html: `
               (function(){
+                try {
+                  // 首屏前同步主题，避免暗色闪烁
+                  if (localStorage.getItem('fish_dice_theme') === 'light') {
+                    document.documentElement.setAttribute('data-theme', 'light');
+                    document.documentElement.style.colorScheme = 'light';
+                  }
+                } catch (e) {}
                 try {
                   var host = window.location.hostname || '';
                   var isOnline =

@@ -3,7 +3,7 @@
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
 import * as roomService from './roomService';
-import type { Room, RoomWithMembers, RoomListItem, CreateRoomInput, DiceLog, PerformCheckInput, PerformCustomInput } from './roomTypes';
+import type { Room, RoomWithMembers, RoomListItem, CreateRoomInput, DiceLog, PerformCheckInput, PerformCustomInput, CombatSession, Combatant, RoomCharacterState } from './roomTypes';
 import { cocCheck, rollDiceGroups } from '../../utils/dice';
 
 interface RoomContextType {
@@ -40,9 +40,35 @@ interface RoomContextType {
     charName?: string | null;
     groupId?: string | null;
     groupName?: string | null;
+    extraPayload?: Record<string, any>;
   }) => Promise<void>;
   // 向当前房间频道广播任意事件（KP 操作通知等；不受 RLS 限制）
   broadcastToRoom: (event: string, payload?: Record<string, any>) => Promise<void>;
+  // 战斗轮（可见范围由 RLS 按公屏 / 密聊群作用域过滤）
+  combatSessions: CombatSession[];
+  // 房间级角色运行时状态（按 cid 索引；战斗造成的 HP 等长期保留）
+  roomCharacterStates: Record<string, RoomCharacterState>;
+  startCombat: (input: {
+    roomId: string;
+    createdBy: string;
+    scopeGroupId: string | null;
+    turnOrder: Combatant[];
+  }) => Promise<CombatSession>;
+  updateCombat: (
+    sessionId: string,
+    patch: Partial<Pick<CombatSession, 'status' | 'phase' | 'round' | 'turn_order' | 'current_index' | 'pending'>>
+  ) => Promise<CombatSession>;
+  endCombat: (sessionId: string) => Promise<void>;
+  applyCombatDamage: (sessionId: string, cid: string, amount: number) => Promise<Combatant[]>;
+  healCombatant: (sessionId: string, cid: string, amount: number) => Promise<Combatant[]>;
+  resolveCombatCon: (sessionId: string, cid: string, success: boolean) => Promise<Combatant[]>;
+  setCombatStatus: (sessionId: string, cid: string, status: string, majorWound: boolean) => Promise<Combatant[]>;
+  addCombatEffects: (
+    sessionId: string,
+    cid: string,
+    effects: { type: 'dot' | 'stun'; rounds: number; damage?: { count: number; sides: number; bonus?: number }[] }[]
+  ) => Promise<Combatant[]>;
+  tickCombatEffects: (sessionId: string, damages: { cid: string; amount: number }[]) => Promise<Combatant[]>;
 }
 
 const RoomContext = createContext<RoomContextType | null>(null);
@@ -58,6 +84,9 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
   const channelStatusRef = useRef<string>('uninitialized');
   const [lobbyRefreshKey, setLobbyRefreshKey] = useState(0);
   const [diceLogs, setDiceLogs] = useState<DiceLog[]>([]);
+  const [combatSessions, setCombatSessions] = useState<CombatSession[]>([]);
+  // 房间级角色运行时状态（按 cid 索引）：战斗造成的 HP 等长期保留
+  const [roomCharacterStates, setRoomCharacterStates] = useState<Record<string, RoomCharacterState>>({});
 
   const setupRoomChannel = useCallback(async (roomId: string) => {
     // 取消旧的 channel
@@ -128,6 +157,51 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
         if (!oldRow?.id || (oldRow.room_id && oldRow.room_id !== roomId)) return;
         console.log('[setupRoomChannel] dice_logs DELETE:', { id: oldRow.id });
         setDiceLogs(prev => prev.filter(l => l.id !== oldRow.id));
+      }
+    );
+
+    // 监听 dice_logs 更新（KP 批准战斗中的掷骰申请等），实时同步到所有相关客户端
+    channel.on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'dice_logs' },
+      (payload) => {
+        const row = (payload as any).new as DiceLog;
+        if (!row || row.room_id !== roomId) return;
+        setDiceLogs(prev => prev.map(l => (l.id === row.id ? row : l)));
+      }
+    );
+
+    // 监听战斗会话变化（开始 / 推进 / 结束；密聊战斗由 RLS 过滤）
+    channel.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'combat_sessions', filter: `room_id=eq.${roomId}` },
+      (payload) => {
+        const row = ((payload as any).new || (payload as any).old) as CombatSession | null;
+        if (!row || row.room_id !== roomId) return;
+        const eventType = (payload as any).eventType as string;
+        if (eventType === 'DELETE') {
+          setCombatSessions(prev => prev.filter(s => s.id !== row.id));
+          return;
+        }
+        setCombatSessions(prev => {
+          const exists = prev.some(s => s.id === row.id);
+          // Realtime 的 UPDATE 只携带发生变化的列（默认 REPLICA IDENTITY），
+          // 必须与本地旧值合并，否则会丢掉 turn_order 等未变字段
+          return exists
+            ? prev.map(s => (s.id === row.id ? { ...s, ...row } : s))
+            : [...prev, row];
+        });
+      }
+    );
+
+    // 监听房间角色运行时状态（战斗造成的 HP / 状态长期保留，不回写角色卡）
+    channel.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'room_character_states', filter: `room_id=eq.${roomId}` },
+      (payload) => {
+        const row = (payload as any).new as RoomCharacterState | null;
+        if (!row || row.room_id !== roomId) return;
+        setRoomCharacterStates(prev => ({ ...prev, [row.cid]: { ...prev[row.cid], ...row } }));
       }
     );
 
@@ -266,6 +340,13 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
   // 发起一次 1D100 检定：掷骰者客户端掷骰 → 写 dice_logs → 实时推送给全房。
   // 检定使用房间创建时配置的房规（大成功 ≤crit_threshold / 大失败 ≥fumble_threshold），
   // 老房间字段缺失时回退默认 3 / 98
+  //
+  // 暗骰（KP 勾选 hidden，或技能为「心理学」时自动暗骰）：
+  // 为保证数据库级信息隔离，采用双行写入：
+  //   真实行 msg_type='hidden'：含真实 roll/target/level，仅 KP 可见（RLS 过滤）
+  //   占位行 msg_type='check'：roll=null、target=null、level='？？？'，全房可见
+  //   占位行 payload.companion_for 指向真实行 id，KP 端据此过滤占位行避免重复
+  //   占位行 label：publicPurpose 为 true 时显示技能名，否则显示「暗骰」
   const performCheck = useCallback(async (input: PerformCheckInput): Promise<void> => {
     const room = currentRoomRef.current;
     if (!room) throw new Error('当前不在房间中');
@@ -275,22 +356,62 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
       room.crit_threshold ?? 3,
       room.fumble_threshold ?? 98,
     );
-    await roomService.insertDiceLog({
-      room_id: room.id,
-      user_id: userId,
-      character_id: input.characterId ?? null,
-      char_name: input.charName ?? null,
-      msg_type: input.hidden ? 'hidden' : 'check',
-      label: input.label,
-      roll: result.roll,
-      target: input.target,
-      level: result.level,
-      // 密聊群内掷骰：payload 携带群 id，RLS 据此限制可见范围（仅群成员与 KP）
-      payload: {
-        ...(input.payload ?? {}),
-        ...(input.groupId ? { group_id: input.groupId, group_name: input.groupName ?? null } : {}),
-      },
-    });
+    const groupPayload = input.groupId
+      ? { group_id: input.groupId, group_name: input.groupName ?? null }
+      : {};
+    const isDark = input.hidden || input.label === '心理学';
+
+    if (isDark) {
+      // 真实行 id 由本地生成：hidden 行 PL 无法回读（SELECT 策略仅 KP 可见）
+      const realId = crypto.randomUUID();
+      await roomService.insertHiddenDiceLog(realId, {
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'hidden',
+        label: input.label,
+        roll: result.roll,
+        target: input.target,
+        level: result.level,
+        payload: { ...(input.payload ?? {}), ...groupPayload },
+      });
+      await roomService.insertDiceLog({
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'check',
+        label: input.publicPurpose ? input.label : '暗骰',
+        roll: null,
+        target: null,
+        level: '？？？',
+        payload: {
+          companion_for: realId,
+          hidden: true,
+          public_purpose: input.publicPurpose ? input.label : null,
+          ...(input.payload ?? {}),
+          ...groupPayload,
+        },
+      });
+    } else {
+      await roomService.insertDiceLog({
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'check',
+        label: input.label,
+        roll: result.roll,
+        target: input.target,
+        level: result.level,
+        // 密聊群内掷骰：payload 携带群 id，RLS 据此限制可见范围（仅群成员与 KP）
+        payload: {
+          ...(input.payload ?? {}),
+          ...groupPayload,
+        },
+      });
+    }
     // 不需要本地追加：自己的 INSERT 也会通过 Postgres Changes 回推，保持单一数据源
   }, [userId]);
 
@@ -303,6 +424,8 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
     charName?: string | null;
     groupId?: string | null;
     groupName?: string | null;
+    // 附加到 request 日志 payload（如理智检定的扣 San 骰设置）
+    extraPayload?: Record<string, any>;
   }): Promise<void> => {
     const room = currentRoomRef.current;
     if (!room) throw new Error('当前不在房间中');
@@ -321,13 +444,16 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
       payload: {
         request_id: crypto.randomUUID(),
         user_ids: input.targetUserIds,
+        ...(input.extraPayload ?? {}),
         ...(input.groupId ? { group_id: input.groupId, group_name: input.groupName ?? null } : {}),
       },
     });
   }, [userId]);
 
-  // 发起一次自由掷骰：本地按 NdM(+加值) 结算 → 写 dice_logs（msg_type='custom'）→ 实时推送给全房。
+  // 发起一次自由掷骰：本地按 NdM(+加值) 结算 → 写 dice_logs → 实时推送给全房。
   // level 字段存完整过程明细，与单机版格式一致，如 2D6+1 = 3+2+1 = 6
+  //
+  // 暗骰（KP 勾选 hidden）：双行写入，真实行仅 KP 可见，占位行全房显示「【暗骰】？？？」
   const performCustomRoll = useCallback(async (input: PerformCustomInput): Promise<void> => {
     const room = currentRoomRef.current;
     if (!room) throw new Error('当前不在房间中');
@@ -342,21 +468,57 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
     const process = result.parts.flatMap(p => p.rolls).join('+');
     const bonusStr = bonus !== 0 ? `${bonus > 0 ? '+' : ''}${bonus}` : '';
     const detail = `${formula}${bonusStr} = ${process}${bonusStr} = ${result.total}`;
+    const label = input.label?.trim() || '自由掷骰';
+    const groupPayload = input.groupId
+      ? { group_id: input.groupId, group_name: input.groupName ?? null }
+      : null;
 
-    await roomService.insertDiceLog({
-      room_id: room.id,
-      user_id: userId,
-      character_id: input.characterId ?? null,
-      char_name: input.charName ?? null,
-      msg_type: 'custom',
-      label: input.label?.trim() || '自由掷骰',
-      roll: result.total,
-      target: null,
-      level: detail,
-      payload: input.groupId
-        ? { group_id: input.groupId, group_name: input.groupName ?? null }
-        : null,
-    });
+    if (input.hidden) {
+      // 真实行 id 由本地生成：hidden 行 PL 无法回读（SELECT 策略仅 KP 可见）
+      const realId = crypto.randomUUID();
+      await roomService.insertHiddenDiceLog(realId, {
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'hidden',
+        label,
+        roll: result.total,
+        target: null,
+        level: detail,
+        payload: groupPayload,
+      });
+      await roomService.insertDiceLog({
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'custom',
+        label: input.publicPurpose ? label : '暗骰',
+        roll: null,
+        target: null,
+        level: '？？？',
+        payload: {
+          companion_for: realId,
+          hidden: true,
+          public_purpose: input.publicPurpose ? label : null,
+          ...(groupPayload ?? {}),
+        },
+      });
+    } else {
+      await roomService.insertDiceLog({
+        room_id: room.id,
+        user_id: userId,
+        character_id: input.characterId ?? null,
+        char_name: input.charName ?? null,
+        msg_type: 'custom',
+        label,
+        roll: result.total,
+        target: null,
+        level: detail,
+        payload: groupPayload,
+      });
+    }
   }, [userId]);
 
   // 向当前房间频道广播任意事件（用于 postgres_changes 因 RLS 丢事件的场景，
@@ -365,6 +527,93 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
     if (!channelRef.current) throw new Error('当前不在房间中');
     await channelRef.current.send({ type: 'broadcast', event, payload });
   }, []);
+
+  // ---------- 战斗轮 ----------
+  const startCombat = useCallback(async (input: {
+    roomId: string;
+    createdBy: string;
+    scopeGroupId: string | null;
+    turnOrder: Combatant[];
+  }): Promise<CombatSession> => {
+    const session = await roomService.startCombat(input);
+    setCombatSessions(prev => [
+      session,
+      ...prev.filter(s => !(s.room_id === session.room_id && s.scope_group_id === session.scope_group_id && s.status === 'active')),
+    ]);
+    return session;
+  }, []);
+
+  const updateCombat = useCallback(async (
+    sessionId: string,
+    patch: Partial<Pick<CombatSession, 'status' | 'phase' | 'round' | 'turn_order' | 'current_index' | 'pending'>>
+  ): Promise<CombatSession> => {
+    const session = await roomService.updateCombatSession(sessionId, patch);
+    setCombatSessions(prev => prev.map(s => (s.id === sessionId ? session : s)));
+    return session;
+  }, []);
+
+  const endCombat = useCallback(async (sessionId: string): Promise<void> => {
+    await roomService.endCombatSession(sessionId);
+    setCombatSessions(prev => prev.map(s => (
+      s.id === sessionId ? { ...s, status: 'ended' as const, pending: null } : s
+    )));
+  }, []);
+
+  const applyCombatDamage = useCallback(async (
+    sessionId: string,
+    cid: string,
+    amount: number
+  ): Promise<Combatant[]> => {
+    const order = await roomService.applyCombatDamage(sessionId, cid, amount);
+    setCombatSessions(prev => prev.map(s => (
+      s.id === sessionId ? { ...s, turn_order: order } : s
+    )));
+    return order;
+  }, []);
+
+  // 战斗状态机：治疗 / 体质检定 / 状态设定 / 附加效果 / 回合结算
+  const syncCombatOrder = useCallback((sessionId: string, order: Combatant[]) => {
+    setCombatSessions(prev => prev.map(s => (
+      s.id === sessionId ? { ...s, turn_order: order } : s
+    )));
+  }, []);
+
+  const healCombatant = useCallback(async (sessionId: string, cid: string, amount: number) => {
+    const order = await roomService.applyCombatHeal(sessionId, cid, amount);
+    syncCombatOrder(sessionId, order);
+    return order;
+  }, [syncCombatOrder]);
+
+  const resolveCombatCon = useCallback(async (sessionId: string, cid: string, success: boolean) => {
+    const order = await roomService.resolveCombatCon(sessionId, cid, success);
+    syncCombatOrder(sessionId, order);
+    return order;
+  }, [syncCombatOrder]);
+
+  const setCombatStatus = useCallback(async (sessionId: string, cid: string, status: string, majorWound: boolean) => {
+    const order = await roomService.setCombatStatus(sessionId, cid, status, majorWound);
+    syncCombatOrder(sessionId, order);
+    return order;
+  }, [syncCombatOrder]);
+
+  const addCombatEffects = useCallback(async (
+    sessionId: string,
+    cid: string,
+    effects: { type: 'dot' | 'stun'; rounds: number; damage?: { count: number; sides: number; bonus?: number }[] }[]
+  ) => {
+    const order = await roomService.addCombatEffects(sessionId, cid, effects);
+    syncCombatOrder(sessionId, order);
+    return order;
+  }, [syncCombatOrder]);
+
+  const tickCombatEffects = useCallback(async (
+    sessionId: string,
+    damages: { cid: string; amount: number }[]
+  ) => {
+    const order = await roomService.tickCombatEffects(sessionId, damages);
+    syncCombatOrder(sessionId, order);
+    return order;
+  }, [syncCombatOrder]);
 
   const loadRoom = useCallback(async (roomId: string): Promise<void> => {
     console.log('[loadRoom] 开始加载房间:', roomId);
@@ -406,6 +655,24 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
           });
         } catch (logErr) {
           console.error('[loadRoom] 加载掷骰日志失败:', logErr);
+        }
+
+        // 拉取战斗会话（RLS 只返回本人可见的公屏 / 密聊战斗）
+        try {
+          const sessions = await roomService.getCombatSessions(roomId);
+          setCombatSessions(sessions);
+        } catch (combatErr) {
+          console.error('[loadRoom] 加载战斗会话失败:', combatErr);
+          setCombatSessions([]);
+        }
+
+        // 拉取房间级角色运行时状态（战斗后的 HP 等长期保留）
+        try {
+          const states = await roomService.getRoomCharacterStates(roomId);
+          setRoomCharacterStates(Object.fromEntries(states.map(s => [s.cid, s])));
+        } catch (stateErr) {
+          console.error('[loadRoom] 加载角色运行时状态失败:', stateErr);
+          setRoomCharacterStates({});
         }
       } else {
         setError('房间不存在');
@@ -489,6 +756,8 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
       setCurrentRoom(null);
       currentRoomRef.current = null;
       setDiceLogs([]);
+      setCombatSessions([]);
+      setRoomCharacterStates({});
       console.log('[leaveRoom] 本地状态已清空');
 
       setLoading(false);
@@ -516,6 +785,8 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
       setCurrentRoom(null);
       currentRoomRef.current = null;
       setDiceLogs([]);
+      setCombatSessions([]);
+      setRoomCharacterStates({});
       setLoading(false);
     } catch (err: any) {
       setError(err.message || '暂离房间失败');
@@ -610,6 +881,8 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
       setCurrentRoom(null);
       currentRoomRef.current = null;
       setDiceLogs([]);
+      setCombatSessions([]);
+      setRoomCharacterStates({});
       setLoading(false);
     } catch (err: any) {
       setError(err.message || '删除房间失败');
@@ -730,6 +1003,17 @@ export function RoomProvider({ userId, children }: { userId: string; children: R
     performCustomRoll,
     sendCheckRequest,
     broadcastToRoom,
+    combatSessions,
+    roomCharacterStates,
+    startCombat,
+    updateCombat,
+    endCombat,
+    applyCombatDamage,
+    healCombatant,
+    resolveCombatCon,
+    setCombatStatus,
+    addCombatEffects,
+    tickCombatEffects,
   };
 
   return <RoomContext.Provider value={value}>{children}</RoomContext.Provider>;

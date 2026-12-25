@@ -15,6 +15,7 @@ export interface WeaponDicePart {
 export type DBType = 'none' | 'half' | 'full';
 
 // 武器附加状态效果
+// 附加状态效果：'burn' 现展示为「持续伤害」（值沿用旧编码以兼容已存角色）
 export type StatusEffect = 'none' | 'burn' | 'stun' | 'burn_stun';
 
 // 角色武器（最多 6 把，含默认"肉搏"）
@@ -24,10 +25,21 @@ export interface Weapon {
   type: 'melee' | 'ranged';   // 近战 / 远程（保留展示与其他机制用）
   damage: WeaponDicePart[];   // 伤害骰子段（最多 3 段），每段可选 +固定数值
   dbType?: DBType;            // 伤害加值类型：无 / 0.5DB / 1DB；旧数据未填时 melee→full, ranged→none
-  statusEffect?: StatusEffect; // 附加状态效果（燃烧 / 眩晕 / 两者）
+  statusEffect?: StatusEffect; // 附加状态效果（持续伤害 / 眩晕 / 两者；可为空表示只造成伤害）
+  // 持续伤害数值（格式同 damage：骰子段 + 每段固定值，可再叠 DB），仅在含持续伤害时填写
+  dotDamage?: WeaponDicePart[];
+  dotDbType?: DBType;
+  dotRounds?: number;         // 持续伤害回合数
+  stunRounds?: number;        // 眩晕回合数
   attacks: number;            // 一回合内可使用次数
   multi: boolean;             // 一次攻击可否打多人
   malfunction: number | null; // 故障值，null = 无
+  // 该武器攻击可否被闪避：undefined / true = 可闪避（默认），false = 不可闪避（如枪械）
+  // 默认武器「肉搏」固定可闪避，不可修改
+  dodgeable?: boolean;
+  // 联机版 KP 临时发放的武器：标记与唯一 id（仅运行时状态使用，不写入角色卡 / 分享码）
+  temp?: boolean;
+  id?: string;
 }
 
 // 角色法术（全部手动输入，法术名称必填）

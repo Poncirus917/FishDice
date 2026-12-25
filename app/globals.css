@@ -27,6 +27,307 @@ body {
   font-family: Arial, Helvetica, sans-serif;
 }
 
+/* ============================================================
+   亮色主题：html[data-theme="light"]
+   Tailwind 的颜色工具类都通过 CSS 变量取色，因此只要重定义
+   配色变量（深色底 ↔ 浅色底、浅色字 ↔ 深色字），再补少量
+   工具类修正，即可整体切换为亮色，无需改动各页面组件。
+   ============================================================ */
+html[data-theme="light"] {
+  color-scheme: light;
+  --background: #eef1f5;
+  --foreground: #1a2430;
+
+  /* ---- 中性色 slate：深底浅字 → 浅底深字（整体压暗一档，避免纯白刺眼） ---- */
+  --color-slate-50: #0b131c;
+  --color-slate-100: #1a2430;
+  --color-slate-200: #27333f;
+  --color-slate-300: #3a4756;
+  --color-slate-400: #4d5b6b;
+  --color-slate-500: #64748b;
+  --color-slate-600: #c6d0dc;
+  --color-slate-700: #dfe5ec;
+  --color-slate-800: #f8fafc;
+  --color-slate-900: #eff2f6;
+  --color-slate-950: #e7ecf2;
+
+  /* ---- 强调色：深色底片 → 浅色底片；浅色文字 → 深色文字 ---- */
+  --color-cyan-50: #053345;
+  --color-cyan-100: #104e64;
+  --color-cyan-200: #005f78;
+  --color-cyan-300: #007492;
+  --color-cyan-800: #a2f4fd;
+  --color-cyan-900: #cefafe;
+  --color-cyan-950: #ecfeff;
+
+  --color-red-50: #460809;
+  --color-red-100: #82181a;
+  --color-red-200: #9f0712;
+  --color-red-300: #bf000f;
+  --color-red-800: #ffcaca;
+  --color-red-900: #ffe2e2;
+  --color-red-950: #fef2f2;
+
+  --color-amber-50: #461901;
+  --color-amber-100: #7b3306;
+  --color-amber-200: #953d00;
+  --color-amber-300: #b75000;
+  --color-amber-800: #fee685;
+  --color-amber-900: #fef3c6;
+  --color-amber-950: #fffbeb;
+
+  --color-blue-50: #162456;
+  --color-blue-100: #1c398e;
+  --color-blue-200: #193cb8;
+  --color-blue-300: #1447e6;
+  --color-blue-800: #bedbff;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: #eff6ff;
+
+  --color-emerald-50: #002c22;
+  --color-emerald-100: #004e3b;
+  --color-emerald-300: #007956;
+  --color-emerald-800: #5ee9b5;
+  --color-emerald-900: #d0fae5;
+  --color-emerald-950: #ecfdf5;
+
+  --color-green-50: #0d542b;
+  --color-green-200: #008138;
+  --color-green-300: #00a544;
+  --color-green-900: #b9f8cf;
+
+  --color-purple-200: #59168b;
+  --color-purple-300: #6e11b0;
+  --color-purple-800: #e9d5ff;
+  --color-purple-900: #f3e8ff;
+  --color-purple-950: #faf5ff;
+
+  --color-orange-50: #441306;
+  --color-orange-100: #7e2a0c;
+  --color-orange-200: #7e2a0c;
+  --color-orange-900: #ffedd5;
+  --color-orange-950: #fff7ed;
+
+  --color-rose-100: #8b0836;
+  --color-rose-200: #8b0836;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: #fff1f2;
+
+  --color-indigo-300: #4f39f6;
+  --color-indigo-800: #c7d2fe;
+  --color-indigo-950: #eef2ff;
+
+  --color-pink-100: #831843;
+  --color-pink-900: #fce7f3;
+  --color-pink-950: #fdf2f8;
+
+  --color-teal-300: #0f766e;
+  --color-sky-400: #0369a1;
+}
+
+/* ---- 白色文字：亮色主题下改为主文字色（深色） ---- */
+html[data-theme="light"] .text-white {
+  color: #1a2430;
+}
+html[data-theme="light"] .hover\:text-white:hover {
+  color: #1a2430;
+}
+/* 图片/黑色遮罩之上的白字保持白色（如头像悬浮“更换”） */
+html[data-theme="light"] [class*="bg-black/"] .text-white {
+  color: #ffffff;
+}
+
+/* ---- 实色强调底上的文字保持白色（按钮 / 徽标 / 图片遮罩） ---- */
+html[data-theme="light"] [class~="bg-black"],
+html[data-theme="light"] [class*="bg-black/"],
+html[data-theme="light"] [class~="bg-cyan-500"],
+html[data-theme="light"] [class~="bg-cyan-600"],
+html[data-theme="light"] [class~="bg-cyan-700"],
+html[data-theme="light"] [class~="bg-blue-500"],
+html[data-theme="light"] [class~="bg-blue-600"],
+html[data-theme="light"] [class~="bg-blue-700"],
+html[data-theme="light"] [class~="bg-red-500"],
+html[data-theme="light"] [class~="bg-red-600"],
+html[data-theme="light"] [class~="bg-red-700"],
+html[data-theme="light"] [class~="bg-emerald-500"],
+html[data-theme="light"] [class~="bg-emerald-600"],
+html[data-theme="light"] [class~="bg-emerald-700"],
+html[data-theme="light"] [class~="bg-green-500"],
+html[data-theme="light"] [class~="bg-green-600"],
+html[data-theme="light"] [class~="bg-green-700"],
+html[data-theme="light"] [class~="bg-purple-500"],
+html[data-theme="light"] [class~="bg-purple-600"],
+html[data-theme="light"] [class~="bg-purple-700"],
+html[data-theme="light"] [class~="bg-amber-500"],
+html[data-theme="light"] [class~="bg-amber-600"],
+html[data-theme="light"] [class~="bg-amber-700"],
+html[data-theme="light"] [class~="bg-orange-500"],
+html[data-theme="light"] [class~="bg-orange-600"],
+html[data-theme="light"] [class~="bg-orange-700"],
+html[data-theme="light"] [class~="bg-indigo-600"],
+html[data-theme="light"] [class~="bg-rose-500"],
+html[data-theme="light"] [class~="bg-rose-600"],
+html[data-theme="light"] [class~="bg-pink-500"],
+html[data-theme="light"] [class~="bg-pink-600"],
+html[data-theme="light"] [class~="bg-teal-500"],
+html[data-theme="light"] [class~="bg-teal-600"],
+html[data-theme="light"] [class~="bg-sky-500"],
+html[data-theme="light"] [class~="bg-sky-600"],
+html[data-theme="light"] [class~="hover:bg-cyan-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-cyan-500"]:hover,
+html[data-theme="light"] [class~="hover:bg-blue-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-red-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-red-500"]:hover,
+html[data-theme="light"] [class~="hover:bg-emerald-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-amber-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-amber-500"]:hover,
+html[data-theme="light"] [class~="hover:bg-green-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-purple-600"]:hover,
+html[data-theme="light"] [class~="hover:bg-orange-600"]:hover {
+  color: #ffffff;
+}
+
+/* ---- 深色实心按钮（红）在亮色主题下改为标准警示红 ---- */
+html[data-theme="light"] [class~="bg-red-800"],
+html[data-theme="light"] [class~="bg-red-900"] {
+  background-color: #e40014;
+}
+html[data-theme="light"] [class~="hover:bg-red-800"]:hover,
+html[data-theme="light"] [class~="hover:bg-red-900"]:hover {
+  background-color: #bf000f;
+}
+
+/* ---- 浅色底片（浅色主题下需保持浅色，避免被反转为深色） ---- */
+html[data-theme="light"] [class~="bg-slate-50"] {
+  background-color: #f5f8fa;
+}
+html[data-theme="light"] [class~="bg-slate-100"] {
+  background-color: #eef1f5;
+}
+html[data-theme="light"] [class~="bg-slate-200"] {
+  background-color: #e3e8ee;
+}
+html[data-theme="light"] [class~="bg-slate-300"] {
+  background-color: #d5dce4;
+}
+
+/* ---- 深色文字（浅色主题下保持深色） ---- */
+html[data-theme="light"] [class~="text-slate-50"] {
+  color: #0b131c;
+}
+html[data-theme="light"] [class~="text-slate-600"] {
+  color: #8593a5;
+}
+html[data-theme="light"] [class~="text-slate-700"] {
+  color: #3a4756;
+}
+html[data-theme="light"] [class~="text-slate-800"] {
+  color: #27333f;
+}
+html[data-theme="light"] [class~="text-slate-900"] {
+  color: #1a2430;
+}
+
+/* ---- 浅色描边（浅色主题下改为浅灰描边） ---- */
+html[data-theme="light"] [class~="border-slate-50"],
+html[data-theme="light"] [class~="border-slate-100"],
+html[data-theme="light"] [class~="border-slate-800"],
+html[data-theme="light"] [class~="border-slate-900"] {
+  border-color: #dfe5ec;
+}
+html[data-theme="light"] [class~="border-slate-200"] {
+  border-color: #cfd7e0;
+}
+
+/* ---- 强调色浅色文字（原为暗底上的亮字）压深，保证白底可读 ---- */
+html[data-theme="light"] [class~="text-cyan-400"],
+html[data-theme="light"] [class~="text-cyan-500"] {
+  color: #007492;
+}
+html[data-theme="light"] [class~="text-red-400"],
+html[data-theme="light"] [class~="text-red-500"] {
+  color: #e40014;
+}
+html[data-theme="light"] [class~="text-amber-400"],
+html[data-theme="light"] [class~="text-amber-500"] {
+  color: #b75000;
+}
+html[data-theme="light"] [class~="text-blue-400"],
+html[data-theme="light"] [class~="text-blue-500"] {
+  color: #155dfc;
+}
+html[data-theme="light"] [class~="text-emerald-400"] {
+  color: #009767;
+}
+html[data-theme="light"] [class~="text-green-400"],
+html[data-theme="light"] [class~="text-green-500"] {
+  color: #00a544;
+}
+html[data-theme="light"] [class~="text-purple-400"] {
+  color: #8200da;
+}
+html[data-theme="light"] [class~="text-orange-400"],
+html[data-theme="light"] [class~="text-orange-500"] {
+  color: #f05100;
+}
+html[data-theme="light"] [class~="text-rose-400"] {
+  color: #be123c;
+}
+html[data-theme="light"] [class~="text-pink-400"] {
+  color: #db2777;
+}
+/* 带透明度的浅色强调文字（如 text-amber-400/80） */
+html[data-theme="light"] [class*="text-cyan-400/"],
+html[data-theme="light"] [class*="text-cyan-500/"] {
+  color: #007492;
+}
+html[data-theme="light"] [class*="text-red-400/"] {
+  color: #e40014;
+}
+html[data-theme="light"] [class*="text-amber-400/"],
+html[data-theme="light"] [class*="text-amber-500/"] {
+  color: #b75000;
+}
+html[data-theme="light"] [class*="text-blue-400/"] {
+  color: #155dfc;
+}
+html[data-theme="light"] [class*="text-emerald-400/"],
+html[data-theme="light"] [class*="text-emerald-500/"] {
+  color: #009767;
+}
+html[data-theme="light"] [class*="text-green-400/"] {
+  color: #00a544;
+}
+html[data-theme="light"] [class*="text-purple-400/"] {
+  color: #8200da;
+}
+html[data-theme="light"] [class*="text-orange-400/"] {
+  color: #f05100;
+}
+html[data-theme="light"] [class*="text-rose-400/"] {
+  color: #be123c;
+}
+html[data-theme="light"] [class*="text-pink-400/"] {
+  color: #db2777;
+}
+
+/* ---- 输入框占位符 ---- */html[data-theme="light"] [class~="placeholder-slate-600"]::placeholder {
+  color: #8593a5;
+}
+html[data-theme="light"] [class~="placeholder-slate-700"]::placeholder {
+  color: #62748e;
+}
+
+/* ---- 全屏遮罩：浅色主题下仍需要压暗背景 ---- */
+html[data-theme="light"] .fixed.inset-0[class*="bg-slate-9"] {
+  background-color: rgba(15, 23, 43, 0.38);
+}
+
+/* ---- 战斗轮掷骰面板的写死暗红底：浅色主题改为浅红底 ---- */
+html[data-theme="light"] [class*="2a1114"] {
+  background-color: #fef2f2;
+}
+
 /* 掷骰结果悬浮提示：进入动画 + 10 秒倒计时圆环 */
 @keyframes dice-toast-in {
   from { opacity: 0; transform: translateX(28px); }
@@ -54,4 +355,43 @@ body {
 
 .popup-slide-right {
   animation: popup-slide-right 0.2s ease-out both;
+}
+
+/* 战斗中的攻击 / 反击指向线：实线 + 流星式光束（一束光飞向目标，尾部渐淡） */
+@keyframes combat-meteor-fly {
+  from { stroke-dashoffset: 0; opacity: 0.25; }
+  15% { opacity: 1; }
+  to { stroke-dashoffset: 100; opacity: 1; }
+}
+
+.combat-strike-base {
+  filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.8));
+}
+
+.combat-strike-meteor {
+  animation: combat-meteor-fly 0.55s ease-out 2 both;
+  filter: drop-shadow(0 0 8px rgba(251, 191, 36, 1)) drop-shadow(0 0 20px rgba(245, 158, 11, 0.85));
+}
+
+/* 光束抵达目标时的冲击光晕 */
+@keyframes combat-strike-impact {
+  0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0; }
+  30% { opacity: 0.95; }
+  100% { transform: translate(-50%, -50%) scale(1.5); opacity: 0; }
+}
+
+.combat-strike-impact {
+  animation: combat-strike-impact 0.5s ease-out 0.4s 2 both;
+}
+
+/* 闪避：受击方头像虚化 + 半透明（约 2.6 秒后恢复原样） */
+@keyframes combat-dodge-ghost {
+  0% { filter: blur(0); opacity: 1; }
+  12% { filter: blur(3px); opacity: 0.4; }
+  82% { filter: blur(3px); opacity: 0.4; }
+  100% { filter: blur(0); opacity: 1; }
+}
+
+.combat-dodge-ghost {
+  animation: combat-dodge-ghost 2.6s ease-in-out both;
 }
